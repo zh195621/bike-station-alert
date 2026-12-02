@@ -1,32 +1,92 @@
 """历史数据加载 + 10 分钟标签构造。
 
-支持两种输入：
-1. CityBikes 历史 Parquet（每月的 {year}{month}-{network}-stats.parquet）
-2. 自己采集的 JSON 快照（见 fetch_live.py）
+支持三种输入：
+1. CityBikes 历史 Parquet（每月快照）
+2. real_bikes.db（完整 SQLite，含 is_renting + 站点坐标）
+3. 自己采集的 JSON 快照
 
 核心逻辑：
 - 按 station_id 分组
-- 同一时间网格（如 1 分钟粒度）取最近已知库存
-- 断流/离线时段标记为数据不足（避免把缺失当成零）
-- label = free_bikes[t+FORECAST_MINUTES] == 0
+- 同一时间网格取最近已知库存
+- 站点关闭（is_renting=0）时 free_bikes=0 不是真正空站，过滤掉
+- label = free_bikes[t+FORECAST_MINUTES] == 0（仅在营业站点上）
 """
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Iterable, Optional
+import sqlite3
 import pandas as pd
 import numpy as np
 
-from .config import FORECAST_MINUTES, CITYBIKE_NETWORKS, STATE_INSUFFICIENT
+from .config import FORECAST_MINUTES, CITYBIKE_NETWORKS
 
 
-def load_citybikes_parquet(path: str | Path) -> pd.DataFrame:
+def load_real_bikes_db(db_path: str | Path,
+                       networks: list[str] | None = None,
+                       require_renting: bool = True) -> pd.DataFrame:
+    """从 real_bikes.db 的 inventory 表加载。
+
+    返回列：station_id | network_tag | ts | free_bikes | is_renting
+    """
+    conn = sqlite3.connect(str(db_path))
+    try:
+        net_filter = ""
+        params = []
+        if networks:
+            placeholders = ",".join("?" * len(networks))
+            net_filter = f"WHERE network_id IN ({placeholders})"
+            params.extend(networks)
+        sql = f"""
+            SELECT network_id AS network_tag, station_id,
+                   observed_at AS ts, available_bikes AS free_bikes,
+                   is_renting
+            FROM inventory
+            {net_filter}
+        """
+        df = pd.read_sql_query(sql, conn, params=params)
+    finally:
+        conn.close()
+
+    df["ts"] = pd.to_datetime(df["ts"], utc=True, errors="coerce")
+    df["free_bikes"] = pd.to_numeric(df["free_bikes"], errors="coerce")
+    df["is_renting"] = pd.to_numeric(df["is_renting"], errors="coerce").fillna(1).astype(int)
+    df = df.dropna(subset=["ts", "free_bikes"])
+
+    if require_renting:
+        n_closed = (df["is_renting"] == 0).sum()
+        df = df[df["is_renting"] == 1].copy()
+        print(f"[load_db] 过滤关闭站点 {n_closed:,} 条, 剩余 {len(df):,}")
+
+    print(f"[load_db] {len(df):,} 行, "
+          f"network={df.network_tag.value_counts().to_dict()}, "
+          f"ts=[{df.ts.min()}, {df.ts.max()}]")
+    return df
+
+
+def load_stations_from_db(db_path: str | Path) -> pd.DataFrame:
+    """从 stations 表加载站点坐标 + 名称。"""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        df = pd.read_sql_query(
+            "SELECT network_id AS network_tag, station_id, name, "
+            "latitude, longitude FROM stations",
+            conn,
+        )
+    finally:
+        conn.close()
+    print(f"[stations] {len(df)} stations")
+    return df
+
+
+def load_citybikes_parquet(path: str | Path,
+                           require_renting: bool = True) -> pd.DataFrame:
     """读 CityBikes 历史 Parquet。
 
     列名参考 analytics repo export：
       entity_id / station_id, network_tag, timestamp, bikes, free, extra...
     返回一个整洁的 long-format DataFrame：
-      station_id | network_tag | ts | free_bikes | total_slots
+      station_id | network_tag | ts | free_bikes [| is_renting]
     """
     df = pd.read_parquet(path)
     print(f"[load] 原始 shape: {df.shape}, 列: {list(df.columns)}")
@@ -57,6 +117,14 @@ def load_citybikes_parquet(path: str | Path) -> pd.DataFrame:
     df = df.dropna(subset=["ts"]).copy()
     df["free_bikes"] = pd.to_numeric(df["free_bikes"], errors="coerce")
     df = df.dropna(subset=["free_bikes"])
+
+    # 新的 Parquet 带 is_renting
+    if "is_renting" in df.columns:
+        df["is_renting"] = pd.to_numeric(df["is_renting"], errors="coerce").fillna(1).astype(int)
+        if require_renting:
+            n_closed = (df["is_renting"] == 0).sum()
+            df = df[df["is_renting"] == 1].copy()
+            print(f"  过滤关闭站点 {n_closed:,} 条, 剩余 {len(df):,}")
 
     return df
 

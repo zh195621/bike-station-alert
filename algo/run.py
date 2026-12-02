@@ -1,7 +1,6 @@
-"""一键跑：读 Parquet → 构造标签 → 基线 + 阈值 + 统一规则 + 逻辑回归 → 评估两城。
+"""一键跑：读 Parquet → 构造标签 → 基线 + 统一规则 → 评估两城。
 
 用法：
-    python -m algo.run --parquet data/202511-bicing-velib.parquet
     python -m algo.run --parquet data/2026-10-with-rental-status.parquet \\
                       --stations-parquet data/stations.parquet
     python -m algo.run --parquet data/xxx.parquet --city barcelona
@@ -17,12 +16,9 @@ import numpy as np
 
 from .config import CITYBIKE_NETWORKS, FORECAST_MINUTES, DATA_DIR, SPATIAL_RADIUS_KM
 from .history import load_citybikes_parquet, build_labels
-from .features import build_features
 from .spatial import build_neighbors, compute_spatial_risk
 from .models import (
     predict_baseline_inventory_unchanged,
-    predict_threshold_rule,
-    train_logistic, predict_logistic,
     fit_universal, predict_universal,
 )
 from .metrics import evaluate
@@ -30,36 +26,22 @@ from .metrics import evaluate
 
 def run_one_city(labels_df: pd.DataFrame,
                  city: str,
-                 forecast_minutes: int,
                  neighbors: dict | None = None) -> None:
-    """跑单城市：基线 → 阈值 → 统一规则（需 neighbors）→ 逻辑回归。"""
+    """跑单城市：基线 → 统一规则（需 neighbors）。"""
     print(f"\n{'='*60}\n  处理城市: {city}\n{'='*60}")
 
-    feats = build_features(labels_df)
-
-    # --- 基线 ---
+    # --- 基线：库存不变，仅需 free_bikes_now ---
     print("\n--- 库存不变基线 ---")
-    base_pred = predict_baseline_inventory_unchanged(feats)
-    evaluate(y_true=feats["label_empty"],
+    base_pred = predict_baseline_inventory_unchanged(labels_df)
+    evaluate(y_true=labels_df["label_empty"],
              y_pred_empty=base_pred,
-             y_data_ok=feats["data_ok"],
+             y_data_ok=labels_df["data_ok"],
              city=f"{city} baseline")
-
-    # --- 阈值规则 ---
-    print("\n--- 阈值规则（旧版硬编码） ---")
-    thr_states = predict_threshold_rule(feats, city=city)
-    thr_pred_empty = thr_states == "empty_risk"
-    evaluate(y_true=feats["label_empty"],
-             y_pred_empty=thr_pred_empty,
-             y_data_ok=feats["data_ok"],
-             city=f"{city} threshold")
 
     # --- 统一规则（自适应阈值 + 空间修正）---
     if neighbors is not None:
         print("\n--- 统一规则（自适应阈值 + 空间修正） ---")
-        # 先在 labels 上算空间风险特征
         sp_df = compute_spatial_risk(labels_df, neighbors)
-        # 时间切片（前半 train，后半 test）
         sp_df = sp_df.sort_values("ts")
         ok = sp_df["data_ok"].fillna(False)
         sp_ok = sp_df[ok].copy()
@@ -68,46 +50,26 @@ def run_one_city(labels_df: pd.DataFrame,
         test  = sp_ok.iloc[mid:]
 
         min_has = fit_universal(train)
-        # 训练集内：纯阈值（关闭空间修正，看阈值效果）
+        # 纯阈值（关闭空间修正，单独看阈值效果）
         pred_base = predict_universal(test, min_has, spatial_strength=10.0)
         evaluate(y_true=test["label_empty"],
                  y_pred_empty=pred_base,
-                 city=f"{city} 统一规则 baseline(纯阈值,min_has={min_has})")
-        # 统一规则完整形态：阈值 + 空间修正
+                 city=f"{city} 纯阈值(min_has={min_has})")
+        # 完整统一规则：阈值 + 空间修正
         pred_full = predict_universal(test, min_has)
         evaluate(y_true=test["label_empty"],
                  y_pred_empty=pred_full,
-                 city=f"{city} 统一规则 +spatial(30%)")
+                 city=f"{city} +spatial(30%)")
     else:
         print("\n--- 统一规则（跳过，需 --stations-parquet 提供坐标） ---")
-
-    # --- 逻辑回归 ---
-    print("\n--- 逻辑回归 ---")
-    ok = feats["data_ok"].fillna(False)
-    feats_ok = feats[ok].copy()
-    feats_ok = feats_ok.sort_values("ts")
-    mid = len(feats_ok) // 2
-    train_idx = feats_ok.index[:mid]
-    test_idx  = feats_ok.index[mid:]
-
-    try:
-        model, feats_used = train_logistic(feats_ok.loc[train_idx],
-                                           feats_ok.loc[train_idx, "label_empty"])
-        pred, _ = predict_logistic(model, feats_ok.loc[test_idx], feats_used)
-        evaluate(y_true=feats_ok.loc[test_idx, "label_empty"],
-                 y_pred_empty=pred,
-                 city=f"{city} logistic (test)")
-    except Exception as e:
-        print(f"  逻辑回归训练失败: {e}")
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--parquet", required=True, help="CityBikes 历史 Parquet 路径")
     p.add_argument("--stations-parquet", default=None,
-                   help="站点坐标 Parquet（含 station_id, network_tag, lat, lon），提供则启用空间特征")
+                   help="站点坐标 Parquet（含 station_id, network_tag, lat, lon），提供则启用统一规则")
     p.add_argument("--city", default=None, help="只跑某城 (barcelona/paris)")
-    p.add_argument("--forecast", type=int, default=FORECAST_MINUTES)
     args = p.parse_args()
 
     path = Path(args.parquet)
@@ -142,12 +104,12 @@ def main():
             continue
 
         print(f"\n构造标签: {city} ({net_tag}), {len(sub):,} 行原始记录")
-        labels = build_labels(sub, forecast_minutes=args.forecast)
+        labels = build_labels(sub, forecast_minutes=FORECAST_MINUTES)
         if len(labels) == 0:
             print(f"  ⚠️ 标签表为空")
             continue
 
-        run_one_city(labels, city, args.forecast, neighbors=neighbors)
+        run_one_city(labels, city, neighbors=neighbors)
 
     print("\n完成。")
 

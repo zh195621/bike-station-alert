@@ -1,4 +1,4 @@
-"""常量配置：城市、阈值、路径。"""
+"""常量配置：城市、路径、统一规则超参。"""
 from pathlib import Path
 
 # CityBikes network ID（v2 API）
@@ -9,19 +9,6 @@ CITYBIKE_NETWORKS = {
 
 # 比赛目标：预测 10 分钟后
 FORECAST_MINUTES = 10
-
-# 三个输出状态
-STATE_HAS_BIKES    = "has_bikes"       # 预计有车
-STATE_EMPTY_RISK   = "empty_risk"      # 空站风险高
-STATE_INSUFFICIENT = "insufficient"    # 数据不足
-
-# ---------- 旧版按城市硬编码阈值（deprecated，保留供 predict_threshold_rule 对比用） ----------
-THRESHOLDS = {
-    "barcelona": {"min_has": 8,  "trend_thresh": 0},   # 空站率 7.4%
-    "paris":     {"min_has": 6,  "trend_thresh": 0},   # 空站率 3.5%
-}
-DEFAULT_MIN_HAS = 6
-DEFAULT_TREND_THRESH = 0
 
 # ---------- 统一规则（当前主推荐方案） ----------
 # min_has 由训练集自适应（TARGET_COVERAGE 下最低 fallback）
