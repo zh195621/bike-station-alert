@@ -140,3 +140,102 @@ def gen_fleet(stations: pd.DataFrame,
                                  lat=lat, lon=lon, load=load))
             vid += 1
     return fleet
+
+
+# ============================================================
+# S3 · 贪心派车逻辑
+# ============================================================
+
+MIN_LOAD_TO_RESCUE = 5   # 少于此载重的车视为"无货"，救不了
+
+
+def trip_time(vehicle: Vehicle,
+              demand_lat: float, demand_lon: float,
+              hour: int,
+              rng: random.Random) -> float:
+    """有货车 → 空站的完整行程时间（分钟）。
+
+    只有一段：车直接从当前位置去空站 → 卸车。
+    """
+    d = haversine_km(vehicle.lat, vehicle.lon, demand_lat, demand_lon)
+    n_drop = min(vehicle.load, MIN_LOAD_TO_RESCUE)  # 至少卸 5 辆
+    return travel_minutes(d, hour, rng) + service_minutes(n_drop)
+
+
+def can_rescue(vehicle: Vehicle,
+               demand_lat: float, demand_lon: float,
+               hour: int,
+               forecast_minutes: int,
+               rng: random.Random | None = None) -> tuple[bool, float]:
+    """判断一辆车能不能在 forecast_minutes 内救这个空站。
+
+    返回 (能不能救, 总耗时分钟)。
+    """
+    rng = rng or random.Random(0)
+    if vehicle.load < MIN_LOAD_TO_RESCUE:
+        # 没货 —— S1 已证明先取再送 >10min，直接放弃
+        return False, float("inf")
+    t = trip_time(vehicle, demand_lat, demand_lon, hour, rng)
+    return t <= forecast_minutes + 1e-9, t
+
+
+def greedy_dispatch(demand_pts: pd.DataFrame,
+                    supply_pts: pd.DataFrame,
+                    fleet: list[Vehicle],
+                    hour: int,
+                    forecast_minutes: int,
+                    rng: random.Random | None = None) -> list[tuple[int, int, float]]:
+    """贪心批量派车：给一堆空站分配空闲车。
+
+    Parameters
+    ----------
+    demand_pts : DataFrame[latitude, longitude, network_tag, orig_index]
+        按紧急度已排好序的空站
+    supply_pts : DataFrame[latitude, longitude, network_tag]
+        富余点坐标（暂没直接用，但接口预留）
+    fleet : 当前车队（会修改 busy_until_min / load / lat / lon）
+    hour : 当前小时
+    forecast_minutes : 预测窗口
+    rng : 随机种子
+
+    Returns
+    -------
+    list[(demand_orig_index, vehicle_vid, trip_minutes)]
+        成功派到车的空站列表
+    """
+    rng = rng or random.Random(0)
+    dispatched: list[tuple[int, int, float]] = []
+
+    for _, d_row in demand_pts.iterrows():
+        net = d_row["network_tag"]
+        lat, lon = d_row["latitude"], d_row["longitude"]
+        orig_idx = int(d_row["orig_index"]) if "orig_index" in d_row else int(d_row.name)
+
+        # 找所有同网络、空闲、有货的车
+        candidates = [v for v in fleet
+                      if v.network_tag == net
+                      and v.load >= MIN_LOAD_TO_RESCUE
+                      and v.busy_until_min <= 0 + 1e-9]   # 现在空闲
+
+        if not candidates:
+            continue
+
+        # 挑最近的那辆
+        dists = np.array([
+            haversine_km(v.lat, v.lon, lat, lon) for v in candidates
+        ])
+        order = np.argsort(dists)
+
+        for idx_pos in order:
+            v = candidates[int(idx_pos)]
+            ok, t = can_rescue(v, lat, lon, hour, forecast_minutes, rng)
+            if ok:
+                # 派出去，更新状态
+                v.busy_until_min = t
+                v.lat = lat
+                v.lon = lon
+                v.load -= min(v.load, MIN_LOAD_TO_RESCUE)
+                dispatched.append((orig_idx, v.vid, t))
+                break   # 一个空站只派一辆车
+
+    return dispatched
