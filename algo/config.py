@@ -15,15 +15,23 @@ STATE_HAS_BIKES    = "has_bikes"       # 预计有车
 STATE_EMPTY_RISK   = "empty_risk"      # 空站风险高
 STATE_INSUFFICIENT = "insufficient"    # 数据不足
 
-# 阈值规则（网格搜索优化后）
-# 通用规则：fb<=0 必空；fb<=min_has 且 trend<trend_thresh → 判空；否则有车
+# ---------- 旧版按城市硬编码阈值（deprecated，保留供 predict_threshold_rule 对比用） ----------
 THRESHOLDS = {
     "barcelona": {"min_has": 8,  "trend_thresh": 0},   # 空站率 7.4%
     "paris":     {"min_has": 6,  "trend_thresh": 0},   # 空站率 3.5%
 }
-# 跨城市通用回退
 DEFAULT_MIN_HAS = 6
 DEFAULT_TREND_THRESH = 0
+
+# ---------- 统一规则（当前主推荐方案） ----------
+# min_has 由训练集自适应（TARGET_COVERAGE 下最低 fallback）
+TARGET_COVERAGE = 0.65
+# 空间强度固定（邻站风险修正强度）
+SPATIAL_STRENGTH = 0.3
+# 升级预警窗口：[min_has+1, min_has+3] 区间 + 空间修正 → 也判空
+SPATIAL_UPGRADE_WINDOW = 3
+# 邻站半径（公里）
+SPATIAL_RADIUS_KM = 0.5
 
 # 路径
 ROOT     = Path(__file__).resolve().parent.parent
