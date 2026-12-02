@@ -239,3 +239,120 @@ def greedy_dispatch(demand_pts: pd.DataFrame,
                 break   # 一个空站只派一辆车
 
     return dispatched
+
+
+# ============================================================
+# S4 · 反事实模拟主循环（与统一规则对接）
+# ============================================================
+
+def simulate_rebalance(sp_df: pd.DataFrame,
+                       stations: pd.DataFrame,
+                       pred_empty: pd.Series,
+                       fleet: list[Vehicle] | None = None,
+                       forecast_minutes: int = 10,
+                       max_routes_per_cycle: int = 20,
+                       sample_hours: int = 6,
+                       seed: int = 42) -> dict:
+    """反事实模拟：如果派车，能救回多少本来会 fallback 的样本。
+
+    流程：
+    1. 统一规则漏报点（pred_has=True & actual_empty=True）作为调配目标
+    2. 按时间片逐批派车（车队状态会随时间片推进更新）
+    3. 返回原始漏报 vs 救回
+
+    Parameters
+    ----------
+    sp_df : pd.DataFrame
+        带 label 的完整 DataFrame，需列: ts, station_id, network_tag,
+        free_bikes_now, label_empty, data_ok
+    stations : pd.DataFrame
+        站点坐标：network_tag, station_id, latitude, longitude
+    pred_empty : pd.Series[bool]，与 sp_df 同 index
+        predict_universal 输出
+    fleet : 车队（None 则 gen_fleet 自动生成，默认 Barcelona 8 / Paris 25）
+    forecast_minutes : 预测窗口
+    max_routes_per_cycle : 每个时间片最多派路线（限制复杂度）
+    sample_hours : 抽多少小时跑（默认 6，跑全量给 24）
+    seed : 随机种子
+    """
+    rng = random.Random(seed)
+
+    # ---- 关键修复：先把 index 对齐成 RangeIndex，再 merge ----
+    # merge 会重置 index，所以在 merge 前就把 sp_df 和 pred_empty 都 reset
+    sp_df = sp_df.reset_index(drop=True)
+    pred_empty = pred_empty.reset_index(drop=True)
+
+    stations_min = stations[["network_tag", "station_id", "latitude", "longitude"]].copy()
+    sp = sp_df.merge(stations_min, on=["network_tag", "station_id"], how="left")
+
+    ok = sp["data_ok"].fillna(False).astype(bool)
+    pred_has = ~pred_empty.reindex(sp.index).fillna(False).astype(bool)
+    is_empty = sp["label_empty"].astype(bool)
+    fallback_mask = ok & pred_has & is_empty
+
+    n_orig_fallback = int(fallback_mask.sum())
+    n_orig_empty = int(is_empty[ok].sum())
+    if n_orig_fallback == 0:
+        return {"n_orig_fallback": 0, "n_saved": 0, "saved_ratio": float("nan"),
+                "n_orig_empty": n_orig_empty, "n_fleet": len(fleet or [])}
+
+    if fleet is None:
+        fleet = gen_fleet(stations, seed=seed)
+
+    # ---- 2. 时间下采样 ----
+    fallback_df = sp[fallback_mask].copy()
+    fallback_df["_orig_idx"] = fallback_df.index
+    unique_hours = sorted(set(t.hour for t in fallback_df["ts"].dropna()))
+    if len(unique_hours) > sample_hours:
+        step = max(1, len(unique_hours) // sample_hours)
+        picked_hours = set(unique_hours[::step])
+    else:
+        picked_hours = set(unique_hours)
+
+    # ---- 3. 按时间片派车 ----
+    saved_indices: set[int] = set()
+    busy_fleet_count = 0   # 累计被派出去的车次数
+
+    for ts, grp in fallback_df.groupby("ts", sort=True):
+        if ts.hour not in picked_hours:
+            continue
+        hour = int(ts.hour)
+
+        # 关键：每个时间片开始时把车队"重置"为全部空闲
+        # （简化假设：前一个时间片派出去的车在 5min 间隔内能回来）
+        for v in fleet:
+            v.busy_until_min = 0.0
+
+        # 按紧急度排序（free_bikes_now 越小越该先救）
+        grp = grp.sort_values("free_bikes_now", ascending=True)
+
+        # 组装 demand_pts
+        demand_pts = grp.rename(columns={"_orig_idx": "orig_index"})[
+            ["latitude", "longitude", "network_tag", "orig_index"]
+        ].copy()
+
+        dispatched = greedy_dispatch(
+            demand_pts=demand_pts,
+            supply_pts=pd.DataFrame(),   # 暂不用
+            fleet=fleet,
+            hour=hour,
+            forecast_minutes=forecast_minutes,
+            rng=rng,
+        )
+
+        for orig_idx, _vid, _t in dispatched:
+            saved_indices.add(int(orig_idx))
+            busy_fleet_count += 1
+
+    n_saved = sum(1 for idx in saved_indices if fallback_mask.get(idx, False))
+
+    return {
+        "n_orig_fallback": n_orig_fallback,
+        "n_saved": n_saved,
+        "n_orig_empty": n_orig_empty,
+        "saved_ratio": n_saved / n_orig_fallback if n_orig_fallback > 0 else float("nan"),
+        "n_fleet": len(fleet),
+        "total_dispatches": busy_fleet_count,
+        "sampled_hours": len(picked_hours),
+        "forecast_minutes": forecast_minutes,
+    }
