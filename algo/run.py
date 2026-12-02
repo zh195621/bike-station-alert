@@ -40,7 +40,7 @@ def run_one_city(labels_df: pd.DataFrame, city: str, forecast_minutes: int) -> N
 
     # 阈值规则
     print("\n--- 阈值规则 ---")
-    thr_states = predict_threshold_rule(feats)
+    thr_states = predict_threshold_rule(feats, city=city)
     thr_pred_empty = thr_states == "empty_risk"
     evaluate(y_true=feats["label_empty"],
              y_pred_empty=thr_pred_empty,

@@ -64,46 +64,42 @@ def load_citybikes_parquet(path: str | Path) -> pd.DataFrame:
 def build_labels(
     df: pd.DataFrame,
     forecast_minutes: int = FORECAST_MINUTES,
-    grid_minutes: int = 1,
+    grid_minutes: int = 5,
     max_gap_minutes: int = 30,
 ) -> pd.DataFrame:
-    """按 station + 时间网格构造 10min 后的标签。
+    """按 station + 时间网格构造 10min 后的标签（向量化版本）。
 
     返回带 label 的 df：
-      station_id | network_tag | ts | free_bikes_now | free_bikes_target | label | data_ok
+      station_id | network_tag | ts | free_bikes_now | free_bikes_target | label_empty | data_ok
     """
-    rows = []
-    for (net, sid), g in df.sort_values("ts").groupby(["network_tag", "station_id"]):
-        g = g.set_index("ts").sort_index()
-        # 重采样到统一网格，取 forward-fill（最近已知值）
-        grid = g.resample(f"{grid_minutes}min")["free_bikes"].first().ffill()
-        # 同时记录 gap：距上一条实际观测多久
-        observed = g["free_bikes"]
-        obs_mask = ~grid.index.isin(observed.index)
+    # 1. 一次性重采样所有站点到统一网格
+    df = df.sort_values(["network_tag", "station_id", "ts"])
+    grid = (df.groupby(["network_tag", "station_id"], group_keys=True)
+              .apply(lambda x: x.set_index("ts")["free_bikes"]
+                            .resample(f"{grid_minutes}min").first()))
+    grid = grid.reset_index()
+    grid.columns = ["network_tag", "station_id", "ts", "free_bikes"]
 
-        ts_vals = grid.index[~obs_mask]   # 只用有真实观测的时刻作为 query 点
-        if len(ts_vals) < forecast_minutes + 1:
-            continue
+    # 2. 前向填充（每个站点独立）
+    grid = grid.sort_values(["network_tag", "station_id", "ts"])
+    grid["free_bikes"] = grid.groupby(["network_tag", "station_id"])["free_bikes"].ffill()
 
-        # target = 10min 后那个时刻的 free_bikes（也是 ffill 后）
-        target_offsets = ts_vals + pd.Timedelta(minutes=forecast_minutes)
-        target_vals = grid.reindex(target_offsets)
+    # 3. shift 取 forecast_minutes 后的目标值
+    shift_n = forecast_minutes // grid_minutes
+    grid["free_bikes_target"] = grid.groupby(["network_tag", "station_id"])["free_bikes"].shift(-shift_n)
 
-        for now_ts, tgt_fb in zip(ts_vals, target_vals):
-            now_fb = grid[now_ts]
-            if pd.isna(now_fb):
-                continue
-            if pd.isna(tgt_fb):
-                rows.append([sid, net, now_ts, int(now_fb), None, None, False])
-                continue
-            data_ok = True
-            label_empty = int(tgt_fb) == 0
-            rows.append([sid, net, now_ts, int(now_fb), int(tgt_fb), label_empty, data_ok])
+    # 4. 只保留有当前值和目标值的行
+    out = grid.dropna(subset=["free_bikes", "free_bikes_target"]).copy()
+    out["free_bikes_now"] = out["free_bikes"].astype(int)
+    out["free_bikes_target"] = out["free_bikes_target"].astype(int)
+    out["label_empty"] = (out["free_bikes_target"] == 0).astype(int)
+    out["data_ok"] = True
 
-    out = pd.DataFrame(rows, columns=[
-        "station_id", "network_tag", "ts",
-        "free_bikes_now", "free_bikes_target",
-        "label_empty", "data_ok",
-    ])
-    print(f"[build_labels] {len(out):,} 条样本, data_ok={out.data_ok.sum():,}")
+    # 调整列顺序
+    out = out[["station_id", "network_tag", "ts",
+               "free_bikes_now", "free_bikes_target",
+               "label_empty", "data_ok"]].reset_index(drop=True)
+
+    print(f"[build_labels] {len(out):,} 条样本, "
+          f"空站率={out.label_empty.mean():.3f}")
     return out

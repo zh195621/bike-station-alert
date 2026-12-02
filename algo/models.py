@@ -9,7 +9,7 @@ from sklearn.preprocessing import StandardScaler
 
 from .config import (
     STATE_HAS_BIKES, STATE_EMPTY_RISK, STATE_INSUFFICIENT,
-    MIN_BIKES_EMPTY_RISK, MIN_BIKES_HAS,
+    THRESHOLDS, DEFAULT_MIN_HAS, DEFAULT_TREND_THRESH,
 )
 
 
@@ -25,15 +25,21 @@ def predict_baseline_inventory_unchanged(df: pd.DataFrame) -> pd.Series:
 
 
 # ---------- 阈值规则 ----------
-def predict_threshold_rule(df: pd.DataFrame) -> pd.Series:
+def predict_threshold_rule(df: pd.DataFrame, city: str | None = None) -> pd.Series:
     """结合当前库存 + 近期趋势的启发式规则。
 
     - free_bikes_now == 0 → empty_risk（必空）
-    - free_bikes_now <= MIN_BIKES_EMPTY_RISK → empty_risk
-    - free_bikes_now >= MIN_BIKES_HAS 且趋势不下降 → has_bikes
-    - free_bikes_now 中等 + 下降趋势 → empty_risk
-    - 缺关键特征 → insufficient（降级为 has_bikes，后端标记数据不足）
+    - free_bikes_now <= min_has 且 trend < trend_thresh → empty_risk
+    - free_bikes_now > min_has → has_bikes
+    - free_bikes_now 在中间且趋势平稳 → has_bikes
+
+    阈值按城市取，未识别则用 DEFAULT。
     """
+    th = THRESHOLDS.get(city, {"min_has": DEFAULT_MIN_HAS,
+                               "trend_thresh": DEFAULT_TREND_THRESH})
+    min_has = th["min_has"]
+    trend_thresh = th["trend_thresh"]
+
     fb = df["free_bikes_now"].fillna(0)
     delta5 = df.get("delta_5min", pd.Series(0, index=df.index)).fillna(0)
     delta15 = df.get("delta_15min", pd.Series(0, index=df.index)).fillna(0)
@@ -41,9 +47,9 @@ def predict_threshold_rule(df: pd.DataFrame) -> pd.Series:
 
     states = pd.Series(STATE_HAS_BIKES, index=df.index, dtype="object")
 
-    states[fb <= MIN_BIKES_EMPTY_RISK] = STATE_EMPTY_RISK
-    states[(fb <= MIN_BIKES_HAS) & (trend < -1)] = STATE_EMPTY_RISK
-    states[fb >= MIN_BIKES_HAS] = STATE_HAS_BIKES
+    states[fb <= 0] = STATE_EMPTY_RISK
+    states[(fb <= min_has) & (trend < trend_thresh)] = STATE_EMPTY_RISK
+    states[fb >= min_has + 1] = STATE_HAS_BIKES
     states[(fb.isna()) | (trend.isna())] = STATE_INSUFFICIENT
 
     return states

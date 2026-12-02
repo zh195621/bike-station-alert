@@ -22,19 +22,23 @@ def add_time_features(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def add_trend_features(df: pd.DataFrame, windows: Iterable[int] = (5, 15)) -> pd.DataFrame:
+def add_trend_features(df: pd.DataFrame, windows: Iterable[int] = (5, 15),
+                       grid_minutes: int = 5) -> pd.DataFrame:
     """同一站点，过去 N 分钟的变化趋势。
 
-    需要 df 先按 (station_id, ts) 排序。
+    按 (network_tag, station_id) 分组计算，避免跨站点污染。
+    windows: 窗口分钟数
+    grid_minutes: 时间网格粒度（build_labels 产出的 grid）
     """
-    df = df.sort_values(["station_id", "ts"]).copy()
+    df = df.sort_values(["network_tag", "station_id", "ts"]).copy()
+    g = df.groupby(["network_tag", "station_id"])["free_bikes_now"]
+
     for w in windows:
-        # 变化量 = 当前 - w 分钟前
-        fb_now = df["free_bikes_now"]
-        # 用 shift 近似（假设 1min grid）：shift w
-        shift_by = int(w)
-        df[f"delta_{w}min"] = fb_now - fb_now.shift(shift_by)
-        df[f"fb_mean_{w}min"] = fb_now.rolling(shift_by + 1).mean()
+        shift_by = max(1, round(w / grid_minutes))
+        df[f"delta_{w}min"] = df["free_bikes_now"] - g.shift(shift_by)
+        df[f"fb_mean_{w}min"] = g.transform(
+            lambda s: s.rolling(shift_by + 1, min_periods=1).mean()
+        )
 
     # 趋势强度（0 稳定，>0 回升，<0 流失）
     if "delta_5min" in df.columns and "delta_15min" in df.columns:

@@ -15,10 +15,15 @@ STATE_HAS_BIKES    = "has_bikes"       # 预计有车
 STATE_EMPTY_RISK   = "empty_risk"      # 空站风险高
 STATE_INSUFFICIENT = "insufficient"    # 数据不足
 
-# 阈值规则初版（跑基线后调）
-MIN_BIKES_EMPTY_RISK = 0          # 当前 free_bikes <= 此值直接判空
-MIN_BIKES_HAS        = 3          # 当前 free_bikes >= 此值判有车
-# 中间区间 + 趋势再分
+# 阈值规则（网格搜索优化后）
+# 通用规则：fb<=0 必空；fb<=min_has 且 trend<trend_thresh → 判空；否则有车
+THRESHOLDS = {
+    "barcelona": {"min_has": 8,  "trend_thresh": 0},   # 空站率 7.4%
+    "paris":     {"min_has": 6,  "trend_thresh": 0},   # 空站率 3.5%
+}
+# 跨城市通用回退
+DEFAULT_MIN_HAS = 6
+DEFAULT_TREND_THRESH = 0
 
 # 路径
 ROOT     = Path(__file__).resolve().parent.parent
