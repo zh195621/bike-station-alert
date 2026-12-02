@@ -1,13 +1,17 @@
-"""调配规划 · 物理模型层（S1）。
+"""调配规划。
 
-纯工具函数：距离 / 时段速度 / 行驶时间 / 装卸车时间。
-不涉及车队、调度、任务分配 —— 那些是 S2/S3 的事。
+S1 ✅ 物理模型：距离 / 时段速度 / 行驶时间 / 装卸车时间
+S2 ✅ 车队 dataclass：Vehicle + gen_fleet 在站点坐标上散布车
+S3 待做 贪心派车逻辑
+S4 待做 与统一规则对接跑反事实模拟
 """
 from __future__ import annotations
 
+import dataclasses
 import random
 
 import numpy as np
+import pandas as pd
 
 
 # ============================================================
@@ -68,3 +72,71 @@ def travel_minutes(dist_km: float, hour: int,
 def service_minutes(n_bikes: int) -> float:
     """装/卸 n_bikes 辆耗时（分钟）。"""
     return max(0.0, n_bikes) * BIKE_LOAD_TIME_SEC / 60.0
+
+
+# ============================================================
+# S2 · 车队 dataclass
+# ============================================================
+
+@dataclasses.dataclass
+class Vehicle:
+    """一辆调度车。
+
+    vid           : 唯一 ID
+    network_tag   : 所属城市网络（bicing / velib）
+    lat / lon     : 当前位置（度）
+    load          : 当前载量（辆）
+    capacity      : 最大载量
+    busy_until_min: 忙到模拟时钟的第几分钟（0.0 = 现在空闲）
+    """
+    vid: int
+    network_tag: str
+    lat: float
+    lon: float
+    load: int = 0
+    capacity: int = VEHICLE_CAPACITY
+    busy_until_min: float = 0.0
+
+
+def gen_fleet(stations: pd.DataFrame,
+              n_per_network: dict[str, int] | None = None,
+              seed: int = 42) -> list[Vehicle]:
+    """按城市在站点坐标表上散布初始车队。
+
+    每辆车：随机放在一个站点附近（±200m 抖动），初始载重 15~20 辆（满载率 ~85%）。
+
+    Parameters
+    ----------
+    stations : pd.DataFrame
+        列: station_id, network_tag, latitude, longitude
+    n_per_network : dict[network_tag, 车数]
+        默认规则：站点 <600 → 8 辆，<1500 → 15 辆，≥1500 → 25 辆
+    seed : 随机种子（可复现）
+
+    Returns
+    -------
+    list[Vehicle]，按 network_tag 自然分组
+    """
+    rng = random.Random(seed)
+    fleet: list[Vehicle] = []
+
+    if n_per_network is None:
+        n_per_network = {
+            net: (8 if len(g) < 600 else 15 if len(g) < 1500 else 25)
+            for net, g in stations.groupby("network_tag")
+        }
+
+    vid = 0
+    for net, g in stations.groupby("network_tag"):
+        coords = g[["latitude", "longitude"]].values
+        n = n_per_network.get(net, 10)
+        for _ in range(n):
+            idx = rng.randrange(len(g))
+            base_lat, base_lon = coords[idx]
+            lat = base_lat + rng.uniform(-0.0015, 0.0015)   # ~200m 抖动
+            lon = base_lon + rng.uniform(-0.0015, 0.0015)
+            load = rng.randrange(15, VEHICLE_CAPACITY + 1)  # 初始载重充足
+            fleet.append(Vehicle(vid=vid, network_tag=net,
+                                 lat=lat, lon=lon, load=load))
+            vid += 1
+    return fleet
