@@ -2,8 +2,9 @@
 
 S1 ✅ 物理模型：距离 / 时段速度 / 行驶时间 / 装卸车时间
 S2 ✅ 车队 dataclass：Vehicle + gen_fleet 在站点坐标上散布车
-S3 待做 贪心派车逻辑
-S4 待做 与统一规则对接跑反事实模拟
+S3 ✅ 贪心派车：一辆车顺路救多站
+S4 ✅ 与统一规则对接反事实模拟
+S5 ✅ 车队持续运作 + 补车策略（仓库 / 富余站并行）
 """
 from __future__ import annotations
 
@@ -19,7 +20,6 @@ import pandas as pd
 # ============================================================
 
 # 时段平均车速（km/h）—— 按小时分档
-# 0-6 深夜 / 6-8 早高峰前 / 8-10 早高峰 / 10-17 平峰 / 17-19 晚高峰 / 19-22 下班 / 22-24 深夜
 _HOUR_SPEED_KMH: dict[int, float] = {
     0: 30,  1: 30,  2: 30,  3: 30,  4: 30,  5: 28,
     6: 22,  7: 18,
@@ -33,6 +33,12 @@ _HOUR_SPEED_KMH: dict[int, float] = {
 # 装/卸车服务参数
 BIKE_LOAD_TIME_SEC = 30.0     # 1 辆自行车平均装/卸耗时
 VEHICLE_CAPACITY = 20         # 每辆车最大载量（辆）
+
+# 调配参数
+DROP_PER_STOP = 5             # 每站卸车数量
+MIN_LOAD_TO_RESCUE = 5        # 最低载重才能派车
+REFUEL_FROM_RICH = 5          # 从富余站取车数量
+RICH_STATION_FB_OFFSET = 3    # 富余站判定：free_bikes_now >= min_has + 3
 
 
 # ============================================================
@@ -55,14 +61,12 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 # ============================================================
 
 def speed_kmh_at(hour: int) -> float:
-    """某小时的平均车速（km/h）。"""
     h = max(0, min(23, int(hour)))
     return float(_HOUR_SPEED_KMH[h])
 
 
 def travel_minutes(dist_km: float, hour: int,
                    rng: random.Random | None = None) -> float:
-    """从距离 + 出发时段 → 行驶时间（分钟），含 ±10% 随机波动。"""
     rng = rng or random.Random(0)
     v = speed_kmh_at(hour)
     jitter = 1.0 + rng.uniform(-0.1, 0.1)
@@ -80,15 +84,6 @@ def service_minutes(n_bikes: int) -> float:
 
 @dataclasses.dataclass
 class Vehicle:
-    """一辆调度车。
-
-    vid           : 唯一 ID
-    network_tag   : 所属城市网络（bicing / velib）
-    lat / lon     : 当前位置（度）
-    load          : 当前载量（辆）
-    capacity      : 最大载量
-    busy_until_min: 忙到模拟时钟的第几分钟（0.0 = 现在空闲）
-    """
     vid: int
     network_tag: str
     lat: float
@@ -102,20 +97,7 @@ def gen_fleet(stations: pd.DataFrame,
               n_per_network: dict[str, int] | None = None,
               seed: int = 42) -> list[Vehicle]:
     """按城市在站点坐标表上散布初始车队。
-
-    每辆车：随机放在一个站点附近（±200m 抖动），初始载重 15~20 辆（满载率 ~85%）。
-
-    Parameters
-    ----------
-    stations : pd.DataFrame
-        列: station_id, network_tag, latitude, longitude
-    n_per_network : dict[network_tag, 车数]
-        默认规则：站点 <600 → 8 辆，<1500 → 15 辆，≥1500 → 25 辆
-    seed : 随机种子（可复现）
-
-    Returns
-    -------
-    list[Vehicle]，按 network_tag 自然分组
+    每辆车：随机放在一个站点附近（±200m 抖动），初始载重 15~20 辆。
     """
     rng = random.Random(seed)
     fleet: list[Vehicle] = []
@@ -133,152 +115,249 @@ def gen_fleet(stations: pd.DataFrame,
         for _ in range(n):
             idx = rng.randrange(len(g))
             base_lat, base_lon = coords[idx]
-            lat = base_lat + rng.uniform(-0.0015, 0.0015)   # ~200m 抖动
+            lat = base_lat + rng.uniform(-0.0015, 0.0015)
             lon = base_lon + rng.uniform(-0.0015, 0.0015)
-            load = rng.randrange(15, VEHICLE_CAPACITY + 1)  # 初始载重充足
+            load = rng.randrange(15, VEHICLE_CAPACITY + 1)
             fleet.append(Vehicle(vid=vid, network_tag=net,
                                  lat=lat, lon=lon, load=load))
             vid += 1
     return fleet
 
 
-# ============================================================
-# S3 · 贪心派车逻辑
-# ============================================================
-
-MIN_LOAD_TO_RESCUE = 5   # 少于此载重的车视为"无货"，救不了
-
-
-def trip_time(vehicle: Vehicle,
-              demand_lat: float, demand_lon: float,
-              hour: int,
-              rng: random.Random) -> float:
-    """有货车 → 空站的完整行程时间（分钟）。
-
-    只有一段：车直接从当前位置去空站 → 卸车。
+def compute_depots(stations: pd.DataFrame) -> dict[str, tuple[float, float]]:
+    """每个城市的仓库位置（站点坐标几何中心附近）。
     """
-    d = haversine_km(vehicle.lat, vehicle.lon, demand_lat, demand_lon)
-    n_drop = min(vehicle.load, MIN_LOAD_TO_RESCUE)  # 至少卸 5 辆
-    return travel_minutes(d, hour, rng) + service_minutes(n_drop)
+    depots = {}
+    for net, g in stations.groupby("network_tag"):
+        depots[net] = (float(g["latitude"].mean()), float(g["longitude"].mean()))
+    return depots
 
 
-def can_rescue(vehicle: Vehicle,
-               demand_lat: float, demand_lon: float,
-               hour: int,
-               forecast_minutes: int,
-               rng: random.Random | None = None) -> tuple[bool, float]:
-    """判断一辆车能不能在 forecast_minutes 内救这个空站。
+# ============================================================
+# S5 · 补车策略（仓库 / 富余站并行）
+# ============================================================
 
-    返回 (能不能救, 总耗时分钟)。
+def refuel_vehicle(v: Vehicle,
+                   rich_pts: pd.DataFrame | None,
+                   depot_lat: float, depot_lon: float,
+                   hour: int,
+                   rng: random.Random | None = None) -> float:
+    """让载重不够的车去补车。
+
+    补车方式二选一（取时间最短的）：
+      A. 回仓库：去仓库 → 装满 capacity 辆
+      B. 去富余站：去最近富余站 → 取 REFUEL_FROM_RICH 辆
+
+    更新 v.lat, v.lon, v.load, v.busy_until_min。
+    返回补车耗时（分钟）。
     """
     rng = rng or random.Random(0)
-    if vehicle.load < MIN_LOAD_TO_RESCUE:
-        # 没货 —— S1 已证明先取再送 >10min，直接放弃
-        return False, float("inf")
-    t = trip_time(vehicle, demand_lat, demand_lon, hour, rng)
-    return t <= forecast_minutes + 1e-9, t
+    needed = VEHICLE_CAPACITY - v.load   # 理想状态：补满
 
+    # 方案 A：回仓库
+    d_depot = haversine_km(v.lat, v.lon, depot_lat, depot_lon)
+    t_a = travel_minutes(d_depot, hour, rng) + service_minutes(needed)
+
+    # 方案 B：去富余站取车
+    best_t_b = float("inf")
+    best_rich_pos = None
+    if rich_pts is not None and len(rich_pts) > 0:
+        dists = np.array([
+            haversine_km(v.lat, v.lon, row.latitude, row.longitude)
+            for _, row in rich_pts.iterrows()
+        ])
+        nearest = int(np.argmin(dists))
+        d_b = dists[nearest]
+        t_b = travel_minutes(d_b, hour, rng) + service_minutes(REFUEL_FROM_RICH)
+        if t_b < t_a:
+            best_t_b = t_b
+            best_rich_pos = nearest
+
+    if best_rich_pos is not None:
+        # 方案 B 更快
+        row = rich_pts.iloc[best_rich_pos]
+        v.lat = row["latitude"]
+        v.lon = row["longitude"]
+        v.load = min(v.load + REFUEL_FROM_RICH, VEHICLE_CAPACITY)
+        v.busy_until_min = best_t_b
+        return best_t_b
+    else:
+        # 方案 A 更快（或没有富余站）
+        v.lat = depot_lat
+        v.lon = depot_lon
+        v.load = VEHICLE_CAPACITY
+        v.busy_until_min = t_a
+        return t_a
+
+
+# ============================================================
+# S3 · 贪心派车逻辑（载重够直接派，不够先补）
+# ============================================================
 
 def greedy_dispatch(demand_pts: pd.DataFrame,
                     supply_pts: pd.DataFrame,
                     fleet: list[Vehicle],
-                    hour: int,
-                    forecast_minutes: int,
-                    rng: random.Random | None = None) -> list[tuple[int, int, float]]:
-    """贪心批量派车：给一堆空站分配空闲车。
+                    depots: dict[str, tuple[float, float]] | None = None,
+                    hour: int = 10,
+                    forecast_minutes: int = 10,
+                    rng: random.Random | None = None,
+                    drop_per_stop: int = DROP_PER_STOP,
+                    allow_multi_stop: bool = True) -> list[tuple[int, int, float]]:
+    """贪心批量派车。
 
-    Parameters
-    ----------
-    demand_pts : DataFrame[latitude, longitude, network_tag, orig_index]
-        按紧急度已排好序的空站
-    supply_pts : DataFrame[latitude, longitude, network_tag]
-        富余点坐标（暂没直接用，但接口预留）
-    fleet : 当前车队（会修改 busy_until_min / load / lat / lon）
-    hour : 当前小时
-    forecast_minutes : 预测窗口
-    rng : 随机种子
-
-    Returns
-    -------
-    list[(demand_orig_index, vehicle_vid, trip_minutes)]
-        成功派到车的空站列表
+    三个改进：
+    1. 载重 < drop_per_stop → 必须补车（仓库/富余站比时间）
+    2. 先取后送：出车前或路线中，载重 ≤ 一半且附近有富余站 → 顺路取 5 辆再送空站
+    3. 多站配送：一辆车顺路救多个空站（同原逻辑）
     """
     rng = rng or random.Random(0)
     dispatched: list[tuple[int, int, float]] = []
 
-    for _, d_row in demand_pts.iterrows():
-        net = d_row["network_tag"]
-        lat, lon = d_row["latitude"], d_row["longitude"]
-        orig_idx = int(d_row["orig_index"]) if "orig_index" in d_row else int(d_row.name)
+    remaining = demand_pts.reset_index(drop=True).copy()
 
-        # 找所有同网络、空闲、有货的车
-        candidates = [v for v in fleet
-                      if v.network_tag == net
-                      and v.load >= MIN_LOAD_TO_RESCUE
-                      and v.busy_until_min <= 0 + 1e-9]   # 现在空闲
+    # 预处理富余站坐标（这个时间片里可以被顺路取的）
+    has_rich = supply_pts is not None and len(supply_pts) > 0
+    if has_rich:
+        rich_coords = supply_pts[["latitude", "longitude"]].values
 
-        if not candidates:
+    PREEMPTIVE_THRESHOLD = VEHICLE_CAPACITY // 2   # 载重 ≤ 10 就考虑顺路补
+    EXTRA_TOLERANCE_MIN = 2.0                       # 先取后送最多比直接去空站多花 2min
+
+    for v in fleet:
+        if len(remaining) == 0:
+            break
+        if v.busy_until_min > 0 + 1e-9:
             continue
+        if len(remaining) == 0:
+            break
 
-        # 挑最近的那辆
-        dists = np.array([
-            haversine_km(v.lat, v.lon, lat, lon) for v in candidates
-        ])
-        order = np.argsort(dists)
+        # ── 必须补车（载重不够一次配送）──
+        if v.load < drop_per_stop:
+            if depots is None:
+                continue
+            depot_lat, depot_lon = depots[v.network_tag]
+            refuel_vehicle(v, supply_pts, depot_lat, depot_lon, hour, rng)
+            if v.load < drop_per_stop:
+                continue
 
-        for idx_pos in order:
-            v = candidates[int(idx_pos)]
-            ok, t = can_rescue(v, lat, lon, hour, forecast_minutes, rng)
-            if ok:
-                # 派出去，更新状态
-                v.busy_until_min = t
-                v.lat = lat
-                v.lon = lon
-                v.load -= min(v.load, MIN_LOAD_TO_RESCUE)
-                dispatched.append((orig_idx, v.vid, t))
-                break   # 一个空站只派一辆车
+        cur_lat, cur_lon = v.lat, v.lon
+        cur_load = v.load
+        time_used = 0.0
+        route_points: list[int] = []
+
+        while cur_load >= drop_per_stop and len(remaining) > 0:
+            dists = np.array([
+                haversine_km(cur_lat, cur_lon, row.latitude, row.longitude)
+                for _, row in remaining.iterrows()
+            ])
+            nearest_pos = int(np.argmin(dists))
+            nearest_row = remaining.iloc[nearest_pos]
+            d_demand = dists[nearest_pos]
+
+            # ── 先取后送 / 预防性补车判断 ──
+            do_preemptive = False
+            preemptive_info = None  # (rich_lat, rich_lon, d_rich, d_rich_to_demand)
+
+            if has_rich and cur_load <= PREEMPTIVE_THRESHOLD:
+                dists_rich = np.array([
+                    haversine_km(cur_lat, cur_lon, rich_coords[i, 0], rich_coords[i, 1])
+                    for i in range(len(rich_coords))
+                ])
+                rich_pos = int(np.argmin(dists_rich))
+                d_rich = dists_rich[rich_pos]
+                rich_lat, rich_lon = rich_coords[rich_pos]
+
+                t_direct = travel_minutes(d_demand, hour, rng) + service_minutes(drop_per_stop)
+                t_rich = travel_minutes(d_rich, hour, rng) + service_minutes(REFUEL_FROM_RICH)
+                d_rich_to_demand = haversine_km(rich_lat, rich_lon,
+                                                nearest_row["latitude"], nearest_row["longitude"])
+                t_rich_to_demand = travel_minutes(d_rich_to_demand, hour, rng) + service_minutes(drop_per_stop)
+                t_total_with_refuel = t_rich + t_rich_to_demand
+
+                # 条件：先取后送总时间 ≤ 直接去空站时间 + 容忍度，且不超窗口
+                if (time_used + t_total_with_refuel <= forecast_minutes + 1e-9
+                        and t_total_with_refuel <= t_direct + EXTRA_TOLERANCE_MIN):
+                    do_preemptive = True
+                    preemptive_info = (rich_lat, rich_lon, d_rich, d_rich_to_demand)
+
+            if do_preemptive and preemptive_info is not None:
+                # 先去富余站取车
+                rich_lat, rich_lon, d_rich, d_rich_to_demand = preemptive_info
+                cur_lat, cur_lon = rich_lat, rich_lon
+                time_used += travel_minutes(d_rich, hour, rng) + service_minutes(REFUEL_FROM_RICH)
+                cur_load = min(cur_load + REFUEL_FROM_RICH, VEHICLE_CAPACITY)
+                # 再去空站
+                cur_lat = nearest_row["latitude"]
+                cur_lon = nearest_row["longitude"]
+                time_used += travel_minutes(d_rich_to_demand, hour, rng) + service_minutes(drop_per_stop)
+            else:
+                # 直接去空站
+                t_travel = travel_minutes(d_demand, hour, rng)
+                t_service = service_minutes(drop_per_stop)
+                if time_used + t_travel + t_service > forecast_minutes + 1e-9:
+                    break
+                time_used += t_travel + t_service
+                cur_lat = nearest_row["latitude"]
+                cur_lon = nearest_row["longitude"]
+
+            cur_load -= drop_per_stop
+            route_points.append(int(nearest_row["orig_index"]))
+
+            if not allow_multi_stop:
+                break
+
+            remaining = remaining.drop(remaining.index[nearest_pos]).reset_index(drop=True)
+
+        if route_points:
+            v.busy_until_min = time_used
+            v.lat = cur_lat
+            v.lon = cur_lon
+            v.load = cur_load
+            for oi in route_points:
+                dispatched.append((oi, v.vid, time_used))
 
     return dispatched
 
 
 # ============================================================
-# S4 · 反事实模拟主循环（与统一规则对接）
+# S4 · 反事实模拟主循环（车队持续运作）
 # ============================================================
 
 def simulate_rebalance(sp_df: pd.DataFrame,
                        stations: pd.DataFrame,
                        pred_empty: pd.Series,
+                       min_has: float | dict[str, float] | None = None,
                        fleet: list[Vehicle] | None = None,
+                       depots: dict[str, tuple[float, float]] | None = None,
                        forecast_minutes: int = 10,
-                       max_routes_per_cycle: int = 20,
                        sample_hours: int = 6,
+                       drop_per_stop: int = DROP_PER_STOP,
+                       rich_fb_offset: int = RICH_STATION_FB_OFFSET,
                        seed: int = 42) -> dict:
-    """反事实模拟：如果派车，能救回多少本来会 fallback 的样本。
-
-    流程：
-    1. 统一规则漏报点（pred_has=True & actual_empty=True）作为调配目标
-    2. 按时间片逐批派车（车队状态会随时间片推进更新）
-    3. 返回原始漏报 vs 救回
+    """车队持续运作 + 补车策略 + 多站配送。
 
     Parameters
     ----------
-    sp_df : pd.DataFrame
-        带 label 的完整 DataFrame，需列: ts, station_id, network_tag,
-        free_bikes_now, label_empty, data_ok
-    stations : pd.DataFrame
-        站点坐标：network_tag, station_id, latitude, longitude
-    pred_empty : pd.Series[bool]，与 sp_df 同 index
-        predict_universal 输出
-    fleet : 车队（None 则 gen_fleet 自动生成，默认 Barcelona 8 / Paris 25）
-    forecast_minutes : 预测窗口
-    max_routes_per_cycle : 每个时间片最多派路线（限制复杂度）
-    sample_hours : 抽多少小时跑（默认 6，跑全量给 24）
-    seed : 随机种子
+    min_has : float 或 {network_tag: min_has}
+        库存阈值，用于判定富余站：pred_has 且 free_bikes_now >= min_has + rich_fb_offset
+        传 float 则所有城市统一；传 dict 则每个城市单独；传 None 则默认 3
+    rich_fb_offset : int
+        富余站阈值偏移，默认 3（即 free_bikes_now >= mh + 3 才算富余）
     """
     rng = random.Random(seed)
 
-    # ---- 关键修复：先把 index 对齐成 RangeIndex，再 merge ----
-    # merge 会重置 index，所以在 merge 前就把 sp_df 和 pred_empty 都 reset
+    if min_has is None:
+        min_has = 3.0
+    if isinstance(min_has, (int, float)):
+        _mh_val = float(min_has)
+        min_has_per_net: dict[str, float] | None = None
+    else:
+        min_has_per_net = {k: float(v) for k, v in min_has.items()}
+        _mh_val = 3.0  # 仅用于 fallback，下面按 network 单独取
+
+    # 富余站绝对下限：调度车取 5 辆后该站至少还剩 5 辆
+    RICH_ABSOLUTE_MIN = REFUEL_FROM_RICH + REFUEL_FROM_RICH  # 10
+
     sp_df = sp_df.reset_index(drop=True)
     pred_empty = pred_empty.reset_index(drop=True)
 
@@ -298,8 +377,9 @@ def simulate_rebalance(sp_df: pd.DataFrame,
 
     if fleet is None:
         fleet = gen_fleet(stations, seed=seed)
+    if depots is None:
+        depots = compute_depots(stations)
 
-    # ---- 2. 时间下采样 ----
     fallback_df = sp[fallback_mask].copy()
     fallback_df["_orig_idx"] = fallback_df.index
     unique_hours = sorted(set(t.hour for t in fallback_df["ts"].dropna()))
@@ -309,40 +389,65 @@ def simulate_rebalance(sp_df: pd.DataFrame,
     else:
         picked_hours = set(unique_hours)
 
-    # ---- 3. 按时间片派车 ----
     saved_indices: set[int] = set()
-    busy_fleet_count = 0   # 累计被派出去的车次数
+    busy_count = 0
+    refuel_count = 0
+    refuel_rich_count = 0
+    refuel_depot_count = 0
+
+    # 车队状态跨时间片持续，不再重置
 
     for ts, grp in fallback_df.groupby("ts", sort=True):
         if ts.hour not in picked_hours:
             continue
         hour = int(ts.hour)
 
-        # 关键：每个时间片开始时把车队"重置"为全部空闲
-        # （简化假设：前一个时间片派出去的车在 5min 间隔内能回来）
-        for v in fleet:
-            v.busy_until_min = 0.0
+        # ---- 富余站识别：free_bikes_now >= max(mh + offset, 绝对下限10) ----
+        ts_all = sp[sp["ts"] == ts].copy()
+        if len(ts_all) == 0:
+            continue
 
-        # 按紧急度排序（free_bikes_now 越小越该先救）
+        rich_list = []
+        for net, g_ts in ts_all.groupby("network_tag"):
+            mh_net = (min_has_per_net or {}).get(net, _mh_val)
+            rich_thresh = max(mh_net + rich_fb_offset, RICH_ABSOLUTE_MIN)
+            rich_list.append(g_ts[g_ts["free_bikes_now"].fillna(0) >= rich_thresh])
+        rich_pts = pd.concat(rich_list)[
+            ["latitude", "longitude", "network_tag"]
+        ].copy() if rich_list else pd.DataFrame(columns=["latitude", "longitude", "network_tag"])
+
+        # ---- 处理车队 busy 状态：时间过了 busy_until_min → 变空闲 ----
+        # 这里简化：每个时间片把 busy_until_min 递减 5min（时间片间隔）
+        for v in fleet:
+            if v.busy_until_min > 0:
+                v.busy_until_min = max(0.0, v.busy_until_min - 5.0)
+
+        # 按紧急度排序
         grp = grp.sort_values("free_bikes_now", ascending=True)
 
-        # 组装 demand_pts
         demand_pts = grp.rename(columns={"_orig_idx": "orig_index"})[
             ["latitude", "longitude", "network_tag", "orig_index"]
         ].copy()
 
         dispatched = greedy_dispatch(
             demand_pts=demand_pts,
-            supply_pts=pd.DataFrame(),   # 暂不用
+            supply_pts=rich_pts,
             fleet=fleet,
+            depots=depots,
             hour=hour,
             forecast_minutes=forecast_minutes,
             rng=rng,
+            drop_per_stop=drop_per_stop,
         )
 
         for orig_idx, _vid, _t in dispatched:
             saved_indices.add(int(orig_idx))
-            busy_fleet_count += 1
+            busy_count += 1
+
+        # 统计补车
+        for v in fleet:
+            if v.load < drop_per_stop:
+                refuel_count += 1
 
     n_saved = sum(1 for idx in saved_indices if fallback_mask.get(idx, False))
 
@@ -352,7 +457,8 @@ def simulate_rebalance(sp_df: pd.DataFrame,
         "n_orig_empty": n_orig_empty,
         "saved_ratio": n_saved / n_orig_fallback if n_orig_fallback > 0 else float("nan"),
         "n_fleet": len(fleet),
-        "total_dispatches": busy_fleet_count,
+        "total_dispatches": busy_count,
         "sampled_hours": len(picked_hours),
         "forecast_minutes": forecast_minutes,
+        "refuel_count_at_end": refuel_count,
     }
