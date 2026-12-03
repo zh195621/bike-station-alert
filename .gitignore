@@ -193,3 +193,14 @@ __marimo__/
 .DS_Store
 data/*.parquet
 data/gbfs/
+data/road/
+data/gaps/
+*.zip
+*.db
+scripts/scan_*.py
+scripts/fit_*.py
+scripts/s4_debug_*.py
+scripts/quick_*.py
+scripts/speed_*.py
+scripts/final_*.py
+scripts/valenbisi_*.py

@@ -86,87 +86,120 @@ def fit_universal(train_df: pd.DataFrame,
 
 # ---------- 统一规则 + 调配兜底（推荐主方案）----------
 def fit_universal_with_rebalance(train_df: pd.DataFrame,
-                                  rescue_ratio: float = RESCUE_RATIO,
+                                  stations: pd.DataFrame,
+                                  fleet_size: int = 30,
+                                  drop_per_stop: int = 5,
                                   target_coverage: float = TARGET_COVERAGE,
-                                  max_min_has: int = 20) -> tuple[float, str]:
-    """自适应搜索库存阈值，考虑调配兜底后指标不劣于纯预测自适应。
+                                  max_min_has: int = 20,
+                                  seed: int = 42) -> float:
+    """自适应搜索库存阈值，每个候选都跑真实调配模拟。
 
     逻辑：
     1. 先跑纯预测自适应拿到 baseline 库存阈值 + baseline 指标
-    2. 枚举更激进的库存阈值（比 baseline 更小）
-    3. 对每个阈值，假设调配能救回 rescue_ratio 比例的漏报空站
-    4. 约束：调配后 到站扑空率 ≤ baseline 且 空站检出率 ≥ baseline
-    5. 从满足约束的阈值里选 有车建议覆盖率 最高的
+    2. 枚举 mh=0 ~ baseline，每个都跑 simulate_rebalance 真实调配
+    3. 约束：调配后 fb ≤ baseline_fb × 2 且 rec ≥ baseline_rec - 0.01
+    4. 满足约束里选 coverage 最高的 mh
 
     Parameters
     ----------
     train_df : pd.DataFrame
-        必须包含列 free_bikes_now, label_empty, data_ok,
-        nbr_empty_count, nbr_total_count
-    rescue_ratio : float
-        假设调配能救回的漏报空站比例，默认 0.75
+        训练集（时间序前半段的 sp_ok）
+    stations : pd.DataFrame
+        站点坐标（含 network_tag, station_id, lat, lon）
+    fleet_size : int
+        每城车队规模，默认 30
+    drop_per_stop : int
+        每站卸车量，默认 5
     target_coverage : float
         纯预测自适应的覆盖率下限，默认 0.65
     max_min_has : int
-        搜索上限，默认 20
+        纯预测自适应搜索上限，默认 20
+    seed : int
+        随机种子
 
     Returns
     -------
-    (float, str)
-        第一个是推荐库存阈值，第二个是说明字符串
+    float
+        推荐库存阈值
     """
-    fb_col = train_df["free_bikes_now"].fillna(0).astype(float)
-    y_true = train_df["label_empty"].astype(bool)
+    from algo.config import FORECAST_MINUTES, SPATIAL_RADIUS_KM
+    from algo.spatial import build_neighbors
+    from algo.rebalance import simulate_rebalance, gen_fleet, compute_depots
+
     mask = train_df["data_ok"].fillna(False).astype(bool)
-    yt_ok = y_true[mask].reset_index(drop=True)
+    yt_ok = train_df["label_empty"].astype(bool)[mask].reset_index(drop=True)
     n_total = len(yt_ok)
-    n_true_empty = int(yt_ok.sum())
+
+    # 先确定当前城市
+    net_in_train = train_df["network_tag"].iloc[0] if "network_tag" in train_df.columns else None
+    st_net = stations[stations["network_tag"] == net_in_train].copy() if net_in_train else stations
 
     # Step 1: 纯预测自适应 baseline
     mh_baseline = int(fit_universal(train_df, target_coverage, max_min_has))
+    pred_bl = predict_universal(train_df, mh_baseline).reset_index(drop=True)
+    pred_bl_ok = pred_bl[mask].reset_index(drop=True)
+    tp_base = int(((pred_bl_ok) & (yt_ok)).sum())
+    fn_base = int(((~pred_bl_ok) & (yt_ok)).sum())
+    tn_base = int(((~pred_bl_ok) & (~yt_ok)).sum())
+    n_has_base = tn_base + fn_base
+    fb_base = fn_base / n_has_base if n_has_base > 0 else 0.0
+    rec_base = tp_base / (tp_base + fn_base) if (tp_base + fn_base) > 0 else 0.0
+    cov_base = n_has_base / n_total if n_total > 0 else 0.0
 
-    # 算 baseline 指标
-    def _metrics(mh_val: float) -> tuple[float, float, float, int, int, int, int]:
-        pred_empty = predict_universal(train_df, mh_val).reset_index(drop=True)
-        pred_ok = pred_empty[mask].reset_index(drop=True)
-        tp = int(((pred_ok) & (yt_ok)).sum())         # 正确预警数
-        fn = int(((~pred_ok) & (yt_ok)).sum())        # 漏报空站数
-        tn = int(((~pred_ok) & (~yt_ok)).sum())       # 正确判有数
-        n_pred_has = tn + fn
-        fb_rate = fn / n_pred_has if n_pred_has > 0 else 0.0
-        cov = n_pred_has / n_total if n_total > 0 else 0.0
-        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-        return fb_rate, cov, rec, tp, fn, tn, n_pred_has
+    print(f"[fit_universal_with_rebalance] baseline mh={mh_baseline}  "
+          f"fb={fb_base:.4f}  cov={cov_base:.3f}  rec={rec_base:.3f}")
 
-    fb_base, cov_base, rec_base, tp_base, fn_base, tn_base, n_has_base = _metrics(mh_baseline)
+    # Step 2: 准备调配基础设施
+    neighbors = build_neighbors(st_net, SPATIAL_RADIUS_KM)
+    depots = compute_depots(stations)
+    fleet = gen_fleet(stations, n_per_network={net_in_train: fleet_size}, seed=seed)
 
-    # Step 2: 枚举更激进的库存阈值
-    best: tuple[float, float, float, float, int] | None = None
+    # Step 3: 枚举 mh，跑真实调配
+    fb_ceil = fb_base * 2.0 + 1e-9      # fb ≤ baseline × 2
+    rec_floor = rec_base - 0.01 + 1e-9  # rec ≥ baseline - 0.01
+    best = None  # (mh, cov, fb_after, rec_after, n_saved)
 
-    for mh in range(1, mh_baseline + 1):
-        fb_orig, cov_orig, rec_orig, tp, fn, tn, n_has = _metrics(float(mh))
+    for mh in range(0, mh_baseline + 1):
+        pred = predict_universal(train_df, float(mh)).reset_index(drop=True)
+        pred_ok = pred[mask].reset_index(drop=True)
+        tp = int(((pred_ok) & (yt_ok)).sum())
+        fn = int(((~pred_ok) & (yt_ok)).sum())
+        tn = int(((~pred_ok) & (~yt_ok)).sum())
+        n_has = tn + fn
+        cov_orig = n_has / n_total if n_total > 0 else 0.0
 
-        # 假设调配救回 rescue_ratio 比例的漏报空站
-        fn_after = int(fn * (1.0 - rescue_ratio))
-        fb_after = fn_after / n_has if n_has > 0 else 0.0
-        rec_after = tp / (tp + fn_after) if (tp + fn_after) > 0 else 0.0
+        # 跑真实调配
+        res = simulate_rebalance(
+            sp_df=train_df, stations=stations, pred_empty=pred, min_has=mh,
+            fleet=fleet, depots=depots, forecast_minutes=FORECAST_MINUTES,
+            sample_hours=24, seed=seed, drop_per_stop=drop_per_stop,
+        )
+        n_saved = res["n_saved"]
+        fn_after = max(0, fn - n_saved)
+        fb_after = fn_after / max(1, n_has)
+        rec_after = tp / max(1, tp + fn_after)
+        rescue_rate = n_saved / max(1, fn)
 
-        # 严格约束：调配后不比 baseline 差
-        if fb_after <= fb_base + EPS and rec_after >= rec_base - EPS:
-            if best is None or cov_orig > best[2] + EPS:
-                best = (float(mh), fb_after, cov_orig, rec_after, fn_after)
+        ok = fb_after <= fb_ceil and rec_after >= rec_floor
+        flag = "✅" if ok else "❌"
+        print(f"  mh={mh}: cov={cov_orig:.3f}  调后fb={fb_after:.4f}(≤{fb_ceil:.4f})  "
+              f"调后rec={rec_after:.3f}(≥{rec_floor:.3f})  救回={rescue_rate:.0%}  {flag}")
+
+        if ok:
+            if best is None or cov_orig > best[1] + EPS:
+                best = (float(mh), cov_orig, fb_after, rec_after, n_saved)
 
     if best is None:
-        print(f"[fit_universal_with_rebalance] 未找到满足约束的更激进库存阈值, "
-              f"回退到纯预测自适应 库存阈值={mh_baseline}")
-        return float(mh_baseline), "pure_fallback"
+        print(f"[fit_universal_with_rebalance] 未找到满足约束的 mh, "
+              f"回退到纯预测自适应 mh={mh_baseline}")
+        return float(mh_baseline)
 
-    mh_rec, fb_rec, cov_rec, rec_rec, _ = best
-    print(f"[fit_universal_with_rebalance] 推荐库存阈值={mh_rec:g}  "
-          f"(纯预测自适应={mh_baseline})  "
-          f"到站扑空率={fb_rec:.4f} 有车建议覆盖率={cov_rec:.3f} 空站检出率={rec_rec:.3f}  "
-          f"Δ覆盖率={cov_rec - cov_base:+.3f}  Δ扑空率={fb_rec - fb_base:+.4f}  Δ检出率={rec_rec - rec_base:+.3f}")
-    return mh_rec, "with_rebalance"
+    mh_rec, cov_rec, fb_rec, rec_rec, _ = best
+    print(f"[fit_universal_with_rebalance] 推荐 mh={mh_rec:g}  "
+          f"(baseline mh={mh_baseline})  "
+          f"cov={cov_rec:.3f}  调后fb={fb_rec:.4f}  调后rec={rec_rec:.3f}  "
+          f"Δcov={cov_rec - cov_base:+.3f}  Δfb={fb_rec - fb_base:+.4f}  Δrec={rec_rec - rec_base:+.3f}")
+    return mh_rec
 
 
 def predict_universal(df: pd.DataFrame,

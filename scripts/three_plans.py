@@ -1,24 +1,41 @@
-"""三方案封存评估（用 config.FROZEN_BASELINES 里的固化参数）。
+"""三方案封存评估（mh 运行时自适应，config 只写框架参数）。
 
 用法：python scripts/three_plans.py
-输出：两城 × 三方案 × 七指标的完整对比表。
+输出：三城 × 三方案 × 七指标的完整对比表。
 """
 import sys
 sys.path.insert(0, r"c:\Users\zh\Desktop\黑客松")
 import pandas as pd
 from algo.config import FROZEN_BASELINES
-from algo.history import load_citybikes_parquet, build_labels
+from algo.history import build_labels
 from algo.spatial import build_neighbors, compute_spatial_risk
 from algo.models import (
     predict_baseline_inventory_unchanged,
     predict_universal,
+    fit_universal,
+    fit_universal_with_rebalance,
 )
 from algo.rebalance import simulate_rebalance, gen_fleet, compute_depots
 
-df = load_citybikes_parquet(r"data\bicing-velib-2026-10-with-rental-status.parquet")
-stations = pd.read_parquet(r"data\bicing-velib-stations-2026-10(1).parquet")
+# ── 加载所有数据 ──
+df1 = pd.read_parquet(r"data\bicing-velib-2026-10-with-rental-status.parquet")
+st1 = pd.read_parquet(r"data\bicing-velib-stations-2026-10.parquet")
+
+df2 = pd.read_parquet(r"data\bicikelj-valenbisi-2026-10-with-rental-status.parquet")
+st2 = pd.read_parquet(r"data\bicikelj-valenbisi-stations-2026-10.parquet")
+
+df = pd.concat([df1, df2], ignore_index=True)
+stations = pd.concat([st1, st2], ignore_index=True)
+
 neighbors = build_neighbors(stations, 0.5)
 depots = compute_depots(stations)
+
+# 要跑的城市（排除 bicikelj）
+CITIES = [
+    ("bicing",   "巴塞",     df1, st1),
+    ("velib",    "巴黎",     df1, st1),
+    ("valenbisi", "瓦伦西亚", df2, st2),
+]
 
 METRIC_NAMES = [
     ("库存阈值", "mh"),
@@ -44,43 +61,57 @@ def calc_metrics(pred_empty, label_empty, data_ok, mh_val=None):
     rec = tp / (tp + fn) if (tp + fn) > 0 else float("nan")
     return {"mh": mh_val, "fb": fb, "cov": cov, "rec": rec, "fn": fn, "tp": tp, "tn": tn}
 
-# 每个城市：预处理一次
+# ── 每个城市：预处理 + 训练/测试切分 ──
 city_cache = {}
-for net, name in [("bicing", "巴塞"), ("velib", "巴黎")]:
-    sub = df[df.network_tag == net].copy()
+for net, name, df_part, st_part in CITIES:
+    sub = df_part[df_part.network_tag == net].copy()
+    st_sub = st_part[st_part.network_tag == net].copy()
     labels = build_labels(sub, forecast_minutes=10)
     sp = compute_spatial_risk(labels, neighbors).sort_values("ts").reset_index(drop=True)
     sp_ok = sp[sp.data_ok.fillna(False)].copy()
     mid = len(sp_ok) // 2
+    train = sp_ok.iloc[:mid].reset_index(drop=True)
     test = sp_ok.iloc[mid:].reset_index(drop=True)
-    city_cache[net] = {"name": name, "test": test}
+    city_cache[net] = {"name": name, "train": train, "test": test, "stations": st_sub}
 
-# 按城市 × 方案跑
+# ── 按城市 × 方案跑 ──
 all_out = {}
-for net in ("bicing", "velib"):
-    name = city_cache[net]["name"]
-    test = city_cache[net]["test"]
+for net, name, _, _ in CITIES:
+    cache = city_cache[net]
+    train = cache["train"]
+    test = cache["test"]
+    st_sub = cache["stations"]
     all_out[net] = {"name": name, "plans": {}}
 
     for plan_name, cfg in FROZEN_BASELINES.items():
-        mh = cfg["mh_by_city"][net]
+        mode = cfg["mode"]
         ss = cfg["spatial_strength"]
         uw = cfg["upgrade_window"]
         fsz = cfg["fleet_size"]
         drop = cfg["drop_per_stop"]
 
-        if plan_name == "基线(库存不变)":
+        if mode == "baseline":
+            mh = 0
             pred = predict_baseline_inventory_unchanged(test).reset_index(drop=True)
             m = calc_metrics(pred, test["label_empty"], test["data_ok"], mh_val=mh)
-        else:
-            pred_raw = predict_universal(test, float(mh), spatial_strength=ss, upgrade_window=uw).reset_index(drop=True)
-            m = calc_metrics(pred_raw, test["label_empty"], test["data_ok"], mh_val=mh)
+
+        elif mode == "planA_adaptive_mh":
+            mh = fit_universal(train)
+            pred = predict_universal(test, float(mh), spatial_strength=ss, upgrade_window=uw).reset_index(drop=True)
+            m = calc_metrics(pred, test["label_empty"], test["data_ok"], mh_val=mh)
+
+        elif mode == "planB_adaptive_mh":
+            mh = fit_universal_with_rebalance(
+                train, stations=st_sub, fleet_size=fsz, drop_per_stop=drop,
+            )
+            pred = predict_universal(test, float(mh), spatial_strength=ss, upgrade_window=uw).reset_index(drop=True)
+            m = calc_metrics(pred, test["label_empty"], test["data_ok"], mh_val=mh)
             if fsz > 0:
-                # 调配救回 → fn 减少 → fb 降低 → rec 提升
                 fleet = gen_fleet(stations, n_per_network={net: fsz}, seed=42)
+                city_depots = compute_depots(st_sub)
                 res = simulate_rebalance(
-                    sp_df=test, stations=stations, pred_empty=pred_raw, min_has=mh,
-                    fleet=fleet, depots=depots, forecast_minutes=10,
+                    sp_df=test, stations=st_sub, pred_empty=pred, min_has=mh,
+                    fleet=fleet, depots=city_depots, forecast_minutes=10,
                     sample_hours=24, seed=42, drop_per_stop=drop,
                 )
                 n_saved = res["n_saved"]
@@ -94,16 +125,16 @@ for net in ("bicing", "velib"):
 
 # ── 打印对比表 ──
 print(f"\n{'='*80}")
-print(f"  共享单车空站预警 — 三方案封存对比")
-print(f"  数据：bicing-velib-2026-10，后半段测试集，邻站半径 0.5km")
+print(f"  共享单车空站预警 — 三方案封存对比（mh 运行时自适应）")
+print(f"  数据：bicing/velib/valenbisi 2026-10，后半段测试集，邻站半径 0.5km")
 print(f"{'='*80}")
 
-for net in ("bicing", "velib"):
-    name = all_out[net]["name"]
-    plans = all_out[net]["plans"]
+for net, name, _, _ in CITIES:
+    info = all_out[net]
+    plans = info["plans"]
 
     print(f"\n{'─'*80}")
-    print(f"  {name}")
+    print(f"  {info['name']}")
     print(f"{'─'*80}")
 
     cols = list(FROZEN_BASELINES.keys())

@@ -3,8 +3,9 @@ from pathlib import Path
 
 # CityBikes network ID（v2 API）
 CITYBIKE_NETWORKS = {
-    "barcelona": "bicing",
-    "paris":     "velib",
+    "barcelona":  "bicing",
+    "paris":      "velib",
+    "valencia":   "valenbisi",
 }
 
 # 比赛目标：预测多少分钟后
@@ -40,31 +41,31 @@ RESCUE_RATIO = 0.75
 DISPATCH_FB_OFFSET = 2
 
 # ---------- 三个封存参照方案（后续所有新方案必须跟这三个比） ----------
-# 数据来源：data/bicing-velib-2026-10-with-rental-status.parquet，后半段作测试集
-# 邻站坐标：data/bicing-velib-stations-2026-10(1).parquet，半径 0.5km
+# mh 由各城训练集自适应得出（方案A: fit_universal, 方案B: fit_universal_with_rebalance）
+# 此配置只写算法框架参数，不硬编码任何城市专属数值
 
 FROZEN_BASELINES = {
     # 基线：库存不变预测（free_bikes_now == 0 → 判空）
     "基线(库存不变)": {
-        "mh_by_city":    {"bicing": 0, "velib": 0},
-        "spatial_strength": None,        # 不启用统一规则空间修正
+        "mode":            "baseline",
+        "spatial_strength": None,
         "upgrade_window":   None,
-        "fleet_size":       0,           # 无调配
+        "fleet_size":       0,
         "drop_per_stop":    None,
     },
     # 方案A：纯预测自适应（统一规则，无调配）
-    # fit_universal 在训练集上自动搜索的 mh，满足 coverage≥0.65 下 fb 最低
+    # mh 由 fit_universal(train) 自适应得出（coverage≥0.65 下 fb 最低）
     "方案A(纯预测自适应)": {
-        "mh_by_city":    {"bicing": 2, "velib": 4},
+        "mode":             "planA_adaptive_mh",
         "spatial_strength": 0.3,
         "upgrade_window":   3,
-        "fleet_size":       0,           # 无调配
+        "fleet_size":       0,
         "drop_per_stop":    None,
     },
     # 方案B：低 mh + 调配兜底（当前最优）
-    # 降低 mh 扩大 coverage，用调配救回漏报，硬约束全部满足
+    # mh 由 fit_universal_with_rebalance(train) 自适应得出（真实调配模拟）
     "方案B(调配兜底)": {
-        "mh_by_city":    {"bicing": 0, "velib": 1},
+        "mode":             "planB_adaptive_mh",
         "spatial_strength": 0.3,
         "upgrade_window":   3,
         "fleet_size":       30,          # 每城 30 辆，救回率已饱和
