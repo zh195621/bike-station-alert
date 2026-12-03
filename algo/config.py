@@ -39,6 +39,39 @@ RESCUE_RATIO = 0.75
 # 真实场景：提前救火，不等它真的空
 DISPATCH_FB_OFFSET = 2
 
+# ---------- 三个封存参照方案（后续所有新方案必须跟这三个比） ----------
+# 数据来源：data/bicing-velib-2026-10-with-rental-status.parquet，后半段作测试集
+# 邻站坐标：data/bicing-velib-stations-2026-10(1).parquet，半径 0.5km
+
+FROZEN_BASELINES = {
+    # 基线：库存不变预测（free_bikes_now == 0 → 判空）
+    "基线(库存不变)": {
+        "mh_by_city":    {"bicing": 0, "velib": 0},
+        "spatial_strength": None,        # 不启用统一规则空间修正
+        "upgrade_window":   None,
+        "fleet_size":       0,           # 无调配
+        "drop_per_stop":    None,
+    },
+    # 方案A：纯预测自适应（统一规则，无调配）
+    # fit_universal 在训练集上自动搜索的 mh，满足 coverage≥0.65 下 fb 最低
+    "方案A(纯预测自适应)": {
+        "mh_by_city":    {"bicing": 2, "velib": 4},
+        "spatial_strength": 0.3,
+        "upgrade_window":   3,
+        "fleet_size":       0,           # 无调配
+        "drop_per_stop":    None,
+    },
+    # 方案B：低 mh + 调配兜底（当前最优）
+    # 降低 mh 扩大 coverage，用调配救回漏报，硬约束全部满足
+    "方案B(调配兜底)": {
+        "mh_by_city":    {"bicing": 0, "velib": 1},
+        "spatial_strength": 0.3,
+        "upgrade_window":   3,
+        "fleet_size":       30,          # 每城 30 辆，救回率已饱和
+        "drop_per_stop":    5,           # 每站卸 5 辆
+    },
+}
+
 # 路径
 ROOT     = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
