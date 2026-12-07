@@ -6,7 +6,7 @@
 import sys
 sys.path.insert(0, r"c:\Users\zh\Desktop\黑客松")
 import pandas as pd
-from algo.config import FROZEN_BASELINES
+from algo.config import FROZEN_BASELINES, compute_fleet_size
 from algo.history import build_labels
 from algo.spatial import build_neighbors, compute_spatial_risk
 from algo.models import (
@@ -87,7 +87,8 @@ for net, name, _, _ in CITIES:
         mode = cfg["mode"]
         ss = cfg["spatial_strength"]
         uw = cfg["upgrade_window"]
-        fsz = cfg["fleet_size"]
+        fsz_cfg = cfg["fleet_size"]
+        fsz = fsz_cfg if fsz_cfg is not None else compute_fleet_size(len(st_sub))
         drop = cfg["drop_per_stop"]
 
         if mode == "baseline":

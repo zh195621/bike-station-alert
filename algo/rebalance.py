@@ -35,7 +35,7 @@ BIKE_LOAD_TIME_SEC = 30.0     # 1 辆自行车平均装/卸耗时
 VEHICLE_CAPACITY = 20         # 每辆车最大载量（辆）
 
 # 调配参数
-DROP_PER_STOP = 5             # 每站卸车数量
+DROP_PER_STOP = 3             # 每站卸车数量（三城扫描一致最优）
 MIN_LOAD_TO_RESCUE = 5        # 最低载重才能派车
 REFUEL_FROM_RICH = 5          # 从富余站取车数量
 RICH_STATION_FB_OFFSET = 3    # 富余站判定：free_bikes_now >= min_has + 3

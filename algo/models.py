@@ -87,8 +87,8 @@ def fit_universal(train_df: pd.DataFrame,
 # ---------- 统一规则 + 调配兜底（推荐主方案）----------
 def fit_universal_with_rebalance(train_df: pd.DataFrame,
                                   stations: pd.DataFrame,
-                                  fleet_size: int = 30,
-                                  drop_per_stop: int = 5,
+                                  fleet_size: int | None = None,
+                                  drop_per_stop: int = 3,
                                   target_coverage: float = TARGET_COVERAGE,
                                   max_min_has: int = 20,
                                   seed: int = 42) -> float:
@@ -106,10 +106,10 @@ def fit_universal_with_rebalance(train_df: pd.DataFrame,
         训练集（时间序前半段的 sp_ok）
     stations : pd.DataFrame
         站点坐标（含 network_tag, station_id, lat, lon）
-    fleet_size : int
-        每城车队规模，默认 30
+    fleet_size : int | None
+        每城车队规模，None 时按站点数自适应 compute_fleet_size
     drop_per_stop : int
-        每站卸车量，默认 5
+        每站卸车量，默认 3（三城扫描一致最优）
     target_coverage : float
         纯预测自适应的覆盖率下限，默认 0.65
     max_min_has : int
@@ -122,7 +122,7 @@ def fit_universal_with_rebalance(train_df: pd.DataFrame,
     float
         推荐库存阈值
     """
-    from algo.config import FORECAST_MINUTES, SPATIAL_RADIUS_KM
+    from algo.config import FORECAST_MINUTES, SPATIAL_RADIUS_KM, compute_fleet_size
     from algo.spatial import build_neighbors
     from algo.rebalance import simulate_rebalance, gen_fleet, compute_depots
 
@@ -133,6 +133,10 @@ def fit_universal_with_rebalance(train_df: pd.DataFrame,
     # 先确定当前城市
     net_in_train = train_df["network_tag"].iloc[0] if "network_tag" in train_df.columns else None
     st_net = stations[stations["network_tag"] == net_in_train].copy() if net_in_train else stations
+
+    # 车队规模：None → 自适应
+    if fleet_size is None:
+        fleet_size = compute_fleet_size(len(st_net))
 
     # Step 1: 纯预测自适应 baseline
     mh_baseline = int(fit_universal(train_df, target_coverage, max_min_has))

@@ -1,5 +1,6 @@
 """常量配置：城市、路径、统一规则超参。"""
 from pathlib import Path
+import math
 
 # CityBikes network ID（v2 API）
 CITYBIKE_NETWORKS = {
@@ -40,6 +41,25 @@ RESCUE_RATIO = 0.75
 # 真实场景：提前救火，不等它真的空
 DISPATCH_FB_OFFSET = 2
 
+# ---------- 车队规模自适应公式（95% 救回率目标） ----------
+# 三城扫描结论：卸=3 固定 + 车队按站点数自适应
+# 瓦伦西亚 314站 → 15辆，巴塞 1000站 → 30辆，巴黎 1600站 → ~46辆
+# 统一公式：车队 = max(round(站点数/35), 15)
+FLEET_PER_STATIONS = 35        # 每 35 站一辆调度车
+FLEET_MIN = 15                 # 小城下限（瓦伦西亚 314/35=9→取 15）
+DROP_PER_STOP = 3              # 固定：每站卸 3 辆（三城一致最优）
+
+
+def compute_fleet_size(n_stations: int) -> int:
+    """根据站点数自适应计算调度车队规模。
+
+    目标：卸=3 时救回率 ≥ 95%。
+    公式：max(round(n_stations / 35), 15)
+    三城验证：瓦伦西亚 314→15(97%)，巴塞 1000→29(95%)，巴黎 1600→46(≥95%)
+    """
+    return max(round(n_stations / FLEET_PER_STATIONS), FLEET_MIN)
+
+
 # ---------- 三个封存参照方案（后续所有新方案必须跟这三个比） ----------
 # mh 由各城训练集自适应得出（方案A: fit_universal, 方案B: fit_universal_with_rebalance）
 # 此配置只写算法框架参数，不硬编码任何城市专属数值
@@ -64,12 +84,14 @@ FROZEN_BASELINES = {
     },
     # 方案B：低 mh + 调配兜底（当前最优）
     # mh 由 fit_universal_with_rebalance(train) 自适应得出（真实调配模拟）
+    # drop_per_stop 固定 3（三城扫描一致最优）
+    # fleet_size=None → 运行时按站点数自适应 compute_fleet_size
     "方案B(调配兜底)": {
         "mode":             "planB_adaptive_mh",
         "spatial_strength": 0.3,
         "upgrade_window":   3,
-        "fleet_size":       30,          # 每城 30 辆，救回率已饱和
-        "drop_per_stop":    5,           # 每站卸 5 辆
+        "fleet_size":       None,     # 自适应：compute_fleet_size(len(stations))
+        "drop_per_stop":    3,        # 固定：每站卸 3 辆
     },
 }
 
