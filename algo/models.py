@@ -122,9 +122,9 @@ def fit_universal_with_rebalance(train_df: pd.DataFrame,
     float
         推荐库存阈值
     """
-    from algo.config import FORECAST_MINUTES, SPATIAL_RADIUS_KM, compute_fleet_size
+    from algo.config import FORECAST_MINUTES, SPATIAL_RADIUS_KM, TARGET_SAVED_RATIO
     from algo.spatial import build_neighbors
-    from algo.rebalance import simulate_rebalance, gen_fleet, compute_depots
+    from algo.rebalance import simulate_rebalance, gen_fleet, compute_depots, find_min_fleet
 
     mask = train_df["data_ok"].fillna(False).astype(bool)
     yt_ok = train_df["label_empty"].astype(bool)[mask].reset_index(drop=True)
@@ -133,10 +133,6 @@ def fit_universal_with_rebalance(train_df: pd.DataFrame,
     # 先确定当前城市
     net_in_train = train_df["network_tag"].iloc[0] if "network_tag" in train_df.columns else None
     st_net = stations[stations["network_tag"] == net_in_train].copy() if net_in_train else stations
-
-    # 车队规模：None → 自适应
-    if fleet_size is None:
-        fleet_size = compute_fleet_size(len(st_net))
 
     # Step 1: 纯预测自适应 baseline
     mh_baseline = int(fit_universal(train_df, target_coverage, max_min_has))
@@ -156,6 +152,16 @@ def fit_universal_with_rebalance(train_df: pd.DataFrame,
     # Step 2: 准备调配基础设施
     neighbors = build_neighbors(st_net, SPATIAL_RADIUS_KM)
     depots = compute_depots(stations)
+
+    # 车队规模：None → 二分搜 mh=0 的最小达标车队（mh=0 覆盖最宽，车队需求最大）
+    if fleet_size is None:
+        pred_0 = predict_universal(train_df, 0.0).reset_index(drop=True)
+        fleet_size = find_min_fleet(
+            sp_df=train_df, stations=st_net, pred_empty=pred_0,
+            min_has=0.0, depots=depots, net_tag=net_in_train,
+            target_saved_ratio=TARGET_SAVED_RATIO,
+            drop_per_stop=drop_per_stop, seed=seed,
+        )
     fleet = gen_fleet(stations, n_per_network={net_in_train: fleet_size}, seed=seed)
 
     # Step 3: 枚举 mh，跑真实调配
@@ -199,8 +205,10 @@ def fit_universal_with_rebalance(train_df: pd.DataFrame,
         return float(mh_baseline)
 
     mh_rec, cov_rec, fb_rec, rec_rec, _ = best
+
+    fit_universal_with_rebalance._last_fleet_size = fleet_size
     print(f"[fit_universal_with_rebalance] 推荐 mh={mh_rec:g}  "
-          f"(baseline mh={mh_baseline})  "
+          f"(baseline mh={mh_baseline})  车队={fleet_size}  "
           f"cov={cov_rec:.3f}  调后fb={fb_rec:.4f}  调后rec={rec_rec:.3f}  "
           f"Δcov={cov_rec - cov_base:+.3f}  Δfb={fb_rec - fb_base:+.4f}  Δrec={rec_rec - rec_base:+.3f}")
     return mh_rec

@@ -6,7 +6,7 @@
 import sys
 sys.path.insert(0, r"c:\Users\zh\Desktop\黑客松")
 import pandas as pd
-from algo.config import FROZEN_BASELINES, compute_fleet_size
+from algo.config import FROZEN_BASELINES
 from algo.history import build_labels
 from algo.spatial import build_neighbors, compute_spatial_risk
 from algo.models import (
@@ -87,8 +87,7 @@ for net, name, _, _ in CITIES:
         mode = cfg["mode"]
         ss = cfg["spatial_strength"]
         uw = cfg["upgrade_window"]
-        fsz_cfg = cfg["fleet_size"]
-        fsz = fsz_cfg if fsz_cfg is not None else compute_fleet_size(len(st_sub))
+        fsz = cfg["fleet_size"]
         drop = cfg["drop_per_stop"]
 
         if mode == "baseline":
@@ -105,10 +104,15 @@ for net, name, _, _ in CITIES:
             mh = fit_universal_with_rebalance(
                 train, stations=st_sub, fleet_size=fsz, drop_per_stop=drop,
             )
+            # fleet_size=None 时 fit_universal_with_rebalance 内部二分搜索了最小车队
+            # 存到 _last_fleet_size，这里取出来用于测试集调配
+            actual_fsz = fsz
+            if actual_fsz is None:
+                actual_fsz = getattr(fit_universal_with_rebalance, "_last_fleet_size", 30)
             pred = predict_universal(test, float(mh), spatial_strength=ss, upgrade_window=uw).reset_index(drop=True)
             m = calc_metrics(pred, test["label_empty"], test["data_ok"], mh_val=mh)
-            if fsz > 0:
-                fleet = gen_fleet(stations, n_per_network={net: fsz}, seed=42)
+            if actual_fsz > 0:
+                fleet = gen_fleet(stations, n_per_network={net: actual_fsz}, seed=42)
                 city_depots = compute_depots(st_sub)
                 res = simulate_rebalance(
                     sp_df=test, stations=st_sub, pred_empty=pred, min_has=mh,

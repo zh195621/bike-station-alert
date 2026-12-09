@@ -462,3 +462,71 @@ def simulate_rebalance(sp_df: pd.DataFrame,
         "forecast_minutes": forecast_minutes,
         "refuel_count_at_end": refuel_count,
     }
+
+
+# ============================================================
+# S6 · 二分搜索最小车队（给定 mh + pred，找救回率达标最小车队）
+# ============================================================
+
+def find_min_fleet(sp_df: pd.DataFrame,
+                   stations: pd.DataFrame,
+                   pred_empty: pd.Series,
+                   min_has: float,
+                   depots: dict[str, tuple[float, float]],
+                   net_tag: str,
+                   target_saved_ratio: float = 0.95,
+                   drop_per_stop: int = DROP_PER_STOP,
+                   sample_hours: int = 24,
+                   seed: int = 42,
+                   max_iter: int = 20,
+                   hi: int | None = None) -> int:
+    """二分搜索最小车队规模，使救回率 ≥ target_saved_ratio。
+
+    用法：pred_empty 必须是对应 sp_df 已经算好的预测（含空间特征）。
+    hi: 可选，已知的上限（比如 mh=0 搜出来的车队），跳过翻倍试探。
+    """
+    n_stations = len(stations)
+    EPS = 1e-9
+
+    def _saved_ratio(fsz: int) -> float:
+        fleet = gen_fleet(stations, n_per_network={net_tag: fsz}, seed=seed)
+        res = simulate_rebalance(
+            sp_df=sp_df, stations=stations, pred_empty=pred_empty, min_has=min_has,
+            fleet=fleet, depots=depots, sample_hours=sample_hours,
+            seed=seed, drop_per_stop=drop_per_stop,
+        )
+        return res.get("saved_ratio", 0.0)
+
+    # 1. 估上限：调用者传了 hi 就直接用，否则自己估
+    lo = 1
+    if hi is not None:
+        # 已知上限，直接二分（不验证上限够不够，调用者保证）
+        pass
+    else:
+        hi = max(round(n_stations / 25), 5)  # 粗估上限
+        hi_ratio = _saved_ratio(hi)
+        for _ in range(max_iter):
+            if hi_ratio >= target_saved_ratio - EPS:
+                break
+            hi *= 2
+            hi_ratio = _saved_ratio(hi)
+            if hi > n_stations:  # 安全上限
+                break
+
+    # 2. 二分
+    best = hi
+    while lo < hi:
+        mid = (lo + hi) // 2
+        r = _saved_ratio(mid)
+        if r >= target_saved_ratio - EPS:
+            best = mid
+            hi = mid
+        else:
+            lo = mid + 1
+
+    # 3. 验证 best
+    final_ratio = _saved_ratio(best)
+    print(f"[find_min_fleet] 目标救回≥{target_saved_ratio:.0%}  "
+          f"最小车队={best}  实际救回={final_ratio:.1%}  "
+          f"(站点数={n_stations})")
+    return best
