@@ -1,0 +1,16 @@
+{
+  "bicing": {
+    "city_cn": "巴塞",
+    "mh_planA": 2.0,
+    "mh_planB": 1.0,
+    "fleet_size_planB": 15,
+    "n_stations": 547
+  },
+  "velib": {
+    "city_cn": "巴黎",
+    "mh_planA": 4.0,
+    "mh_planB": 3.0,
+    "fleet_size_planB": 44,
+    "n_stations": 1520
+  }
+}

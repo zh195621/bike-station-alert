@@ -204,3 +204,12 @@ scripts/quick_*.py
 scripts/speed_*.py
 scripts/final_*.py
 scripts/valenbisi_*.py
+
+# 实时快照数据（每次 watcher 刷新覆盖）
+citybikes-live-integration/backend/data/*.json
+
+# 临时调试脚本
+scripts/debug_*.py
+scripts/diag*.py
+scripts/test_comparison.py
+scripts/precompute_params.py

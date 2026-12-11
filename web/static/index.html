@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>共享单车空站预警 · 三方案对比演示</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<!-- Leaflet (local copy) -->
+<link rel="stylesheet" href="vendor/leaflet.css">
+<script src="vendor/leaflet.js"></script>
+
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; height: 100vh; display: flex; flex-direction: column; background: #1a1a2e; color: #eee; }
+
+  #toolbar {
+    display: flex; align-items: center; gap: 16px; padding: 12px 20px;
+    background: linear-gradient(90deg, #16213e, #0f3460);
+    border-bottom: 2px solid #e94560; flex-wrap: wrap;
+  }
+  #toolbar h1 { font-size: 18px; font-weight: 600; color: #e94560; }
+  #toolbar .spacer { flex: 1; }
+
+  .city-select {
+    display: flex; gap: 4px; background: rgba(255,255,255,0.05);
+    border-radius: 8px; padding: 3px;
+  }
+  .city-btn {
+    padding: 6px 14px; border: none; border-radius: 6px; cursor: pointer;
+    background: transparent; color: #bbb; font-size: 13px; transition: all 0.2s;
+  }
+  .city-btn.active { background: #e94560; color: #fff; font-weight: 600; }
+  .city-btn:hover:not(.active) { color: #fff; background: rgba(255,255,255,0.1); }
+
+  .plan-tabs {
+    display: flex; gap: 4px; background: rgba(255,255,255,0.05);
+    border-radius: 8px; padding: 3px;
+  }
+  .plan-tab {
+    padding: 6px 14px; border: none; border-radius: 6px; cursor: pointer;
+    background: transparent; color: #bbb; font-size: 13px; transition: all 0.2s;
+  }
+  .plan-tab.active { background: #0f9d58; color: #fff; font-weight: 600; }
+  .plan-tab:hover:not(.active) { color: #fff; background: rgba(255,255,255,0.1); }
+
+  .refresh-info { font-size: 12px; color: #888; }
+  .refresh-info .countdown { color: #e94560; font-weight: 600; }
+
+  #map { flex: 1; position: relative; }
+
+  /* 自定义图标 */
+  .station-icon {
+    width: 14px; height: 14px; border-radius: 50%;
+    border: 2px solid rgba(0,0,0,0.4); box-shadow: 0 2px 4px rgba(0,0,0,0.3);
+    transition: transform 0.15s;
+  }
+  .station-icon:hover { transform: scale(1.6); z-index: 100; }
+  .station-icon.empty { background: #e94560; }
+  .station-icon.has { background: #0f9d58; }
+  .station-icon.unknown { background: #888; }
+
+  .vehicle-icon {
+    width: 22px; height: 22px; background: #ffc107;
+    border: 2px solid #b8860b; border-radius: 4px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700; color: #000;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.5);
+    animation: pulse 2s infinite;
+  }
+  .vehicle-icon.busy { background: #ff5722; border-color: #bf360c; }
+
+  @keyframes pulse {
+    0%, 100% { box-shadow: 0 2px 8px rgba(0,0,0,0.5); }
+    50% { box-shadow: 0 2px 16px rgba(255,193,7,0.6); }
+  }
+
+  /* 统计面板 */
+  #stats-panel {
+    position: absolute; top: 12px; right: 12px; z-index: 1000;
+    background: rgba(22,33,62,0.95); border-radius: 10px;
+    padding: 14px 18px; min-width: 260px; max-width: 300px;
+    border: 1px solid rgba(233,69,96,0.3);
+    box-shadow: 0 4px 20px rgba(0,0,0,0.4);
+    max-height: calc(100vh - 24px); overflow-y: auto;
+  }
+  #stats-panel h3 { font-size: 13px; color: #e94560; margin-bottom: 10px; font-weight: 600; }
+  #stats-panel h4 { font-size: 12px; color: #6cb4ee; margin: 10px 0 6px; font-weight: 600; }
+  .stat-row { display: flex; justify-content: space-between; font-size: 13px; padding: 3px 0; }
+  .stat-row .val { font-weight: 600; }
+  .stat-empty { color: #e94560; }
+  .stat-has { color: #0f9d58; }
+  .stat-delim { height: 1px; background: rgba(255,255,255,0.1); margin: 8px 0; }
+
+  /* 预测对比表 */
+  .cmp-table { width: 100%; font-size: 11px; border-collapse: collapse; margin-top: 4px; }
+  .cmp-table th { text-align: right; padding: 2px 4px; color: #6cb4ee; font-weight: 600; }
+  .cmp-table th:first-child { text-align: left; }
+  .cmp-table td { padding: 2px 4px; text-align: right; font-variant-numeric: tabular-nums; }
+  .cmp-table td:first-child { text-align: left; color: #ccc; }
+  .cmp-table .good { color: #0f9d58; font-weight: 600; }
+  .cmp-table .warn { color: #ffb74d; }
+  .cmp-table .bad { color: #e94560; font-weight: 600; }
+  .cmp-sub { font-size: 10px; color: #888; margin-top: 4px; }
+  .cmp-note { font-size: 11px; color: #888; font-style: italic; margin-top: 4px; }
+
+  /* 图例 */
+  #legend {
+    position: absolute; bottom: 18px; left: 12px; z-index: 1000;
+    background: rgba(22,33,62,0.95); border-radius: 10px;
+    padding: 12px 16px; font-size: 12px;
+    border: 1px solid rgba(233,69,96,0.3);
+  }
+  #legend h4 { font-size: 12px; color: #e94560; margin-bottom: 8px; }
+  .legend-item { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+  .legend-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .legend-box { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+
+  /* Popup */
+  .leaflet-popup-content-wrapper {
+    background: #16213e; color: #eee; border-radius: 8px;
+  }
+  .leaflet-popup-tip { background: #16213e; }
+  .popup-row { display: flex; justify-content: space-between; font-size: 13px; margin: 2px 0; }
+  .popup-title { font-weight: 600; color: #e94560; margin-bottom: 8px; }
+
+  .loading { position: absolute; top: 50%; left: 50%;
+    transform: translate(-50%, -50%); color: #888; font-size: 14px; }
+</style>
+</head>
+<body>
+
+<div id="toolbar">
+  <h1>🚲 共享单车空站预警 · 三方案对比</h1>
+  <div class="spacer"></div>
+
+  <div class="city-select" id="citySelect">
+    <button class="city-btn active" data-net="bicing">巴塞 (Bicing)</button>
+    <button class="city-btn" data-net="velib">巴黎 (Vélib)</button>
+  </div>
+
+  <div class="plan-tabs" id="planTabs">
+    <button class="plan-tab active" data-plan="base">基线</button>
+    <button class="plan-tab" data-plan="plan_a">方案A · 阈值+空间</button>
+    <button class="plan-tab" data-plan="plan_b">方案B · 调配兜底</button>
+  </div>
+
+  <div class="refresh-info">
+    下次刷新: <span class="countdown" id="countdown">--</span>
+  </div>
+</div>
+
+<div id="map">
+  <div class="loading" id="loading">加载中...</div>
+
+  <div id="stats-panel">
+    <h3 id="statsTitle">实时统计</h3>
+    <div class="stat-row"><span>总站点</span><span class="val" id="sTotal">--</span></div>
+    <div class="stat-delim"></div>
+    <div class="stat-row"><span id="sLabelEmpty">基线·空站</span><span class="val stat-empty" id="sEmpty">--</span></div>
+    <div class="stat-row"><span id="sLabelHas">基线·有车</span><span class="val stat-has" id="sHas">--</span></div>
+    <div class="stat-delim"></div>
+    <div id="dispatchBox" style="display:none;">
+      <div class="stat-delim"></div>
+      <div class="stat-row"><span>调配目标</span><span class="val" id="sDispatch">--</span></div>
+      <div class="stat-row"><span>在途车辆</span><span class="val" id="sVehicle">--</span></div>
+      <div class="stat-row"><span>车队总数</span><span class="val" id="sFleet">--</span></div>
+    </div>
+
+    <h4>📊 10分钟前预测 vs 现在实际</h4>
+    <div id="cmpSection">
+      <div class="cmp-note">等待历史数据... (首次刷新后 10 分钟开始产出对比)</div>
+    </div>
+  </div>
+
+  <div id="legend">
+    <h4>图例</h4>
+    <div class="legend-item"><span class="legend-dot" style="background:#e94560"></span>空站 (预警)</div>
+    <div class="legend-item"><span class="legend-dot" style="background:#0f9d58"></span>车辆充足</div>
+    <div class="legend-item"><span class="legend-dot" style="background:#888"></span>关闭/未知</div>
+    <div class="legend-item"><span class="legend-box" style="background:#ffc107;border:1px solid #b8860b"></span>调度车</div>
+  </div>
+</div>
+
+<script>
+  const API_BASE = "http://127.0.0.1:8000";
+  let currentCity = "bicing";
+  let currentPlan = "base";
+  let map, stationsLayer, vehiclesLayer, routesLayer;
+  let lastData = null;
+  let countdown = 120;
+
+  const CITY_VIEW = {
+    bicing: { lat: 41.3851, lng: 2.1734, zoom: 13 },
+    velib:  { lat: 48.8566, lng: 2.3522, zoom: 12 },
+  };
+
+  // ── 初始化地图 ──
+  const v0 = CITY_VIEW[currentCity];
+  map = L.map('map', { zoomControl: true, center: [v0.lat, v0.lng], zoom: v0.zoom });
+
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '© OpenStreetMap'
+  }).addTo(map);
+
+  stationsLayer = L.layerGroup().addTo(map);
+  vehiclesLayer = L.layerGroup().addTo(map);
+  routesLayer = L.layerGroup().addTo(map);
+
+  // ── 事件绑定 ──
+  document.querySelectorAll(".city-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".city-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      currentCity = btn.dataset.net;
+      const v = CITY_VIEW[currentCity];
+      map.setView([v.lat, v.lng], v.zoom);
+      fetchData();
+    });
+  });
+
+  document.querySelectorAll(".plan-tab").forEach(tab => {
+    tab.addEventListener("click", () => {
+      document.querySelectorAll(".plan-tab").forEach(t => t.classList.remove("active"));
+      tab.classList.add("active");
+      currentPlan = tab.dataset.plan;
+      renderAll();
+    });
+  });
+
+  // ── 取数据 ──
+  async function fetchData() {
+    try {
+      document.getElementById("loading").style.display = "block";
+      const resp = await fetch(`${API_BASE}/api/snapshot/${currentCity}`);
+      if (!resp.ok) throw new Error(resp.status);
+      lastData = await resp.json();
+      document.getElementById("loading").style.display = "none";
+      renderAll();
+      countdown = 120;
+    } catch (e) {
+      document.getElementById("loading").textContent = `❌ 后端未启动 (${e.message})。请先运行: python web/server.py`;
+      document.getElementById("loading").style.display = "block";
+    }
+  }
+
+  // ── 渲染 ──
+  function planField(plan) {
+    return { base: "plan_base", plan_a: "plan_a", plan_b: "plan_b" }[plan] || "plan_base";
+  }
+
+  function renderStations() {
+    stationsLayer.clearLayers();
+    if (!lastData) return;
+    const field = planField(currentPlan);
+    lastData.stations.forEach(s => {
+      let status;
+      if (s.is_renting === 0) status = "unknown";
+      else status = s[field] === "empty" ? "empty" : "has";
+
+      const icon = L.divIcon({
+        className: "",
+        html: `<div class="station-icon ${status}"></div>`,
+        iconSize: [14, 14],
+        iconAnchor: [7, 7],
+      });
+      const m = L.marker([s.latitude, s.longitude], { icon });
+
+      // popup 显示三方案对比
+      const popup = `
+        <div class="popup-title">${s.station_id.substring(0, 12)}</div>
+        <div class="popup-row"><span>当前库存</span><span class="val">${s.free_bikes}</span></div>
+        <div class="popup-row"><span>关闭/未知</span><span class="val">${s.is_renting === 0 ? '✅ 关门' : ''}</span></div>
+        <hr style="border-color:rgba(255,255,255,0.1);margin:6px 0">
+        <div class="popup-row"><span>基线预测</span><span>${s.plan_base === 'empty' ? '🚨 空站' : '✅ 有车'}</span></div>
+        <div class="popup-row"><span>方案A预测</span><span>${s.plan_a === 'empty' ? '🚨 空站' : '✅ 有车'}</span></div>
+        <div class="popup-row"><span>方案B预测</span><span>${s.plan_b === 'empty' ? '🚨 空站' : '✅ 有车'}</span></div>
+      `;
+      m.bindPopup(popup);
+      stationsLayer.addLayer(m);
+    });
+  }
+
+  function renderVehicles() {
+    vehiclesLayer.clearLayers();
+    routesLayer.clearLayers();
+    if (!lastData) return;
+
+    const vehicles = lastData.vehicles || [];
+    const hasActive = vehicles.some(v => v.n_targets > 0);
+
+    vehicles.forEach(v => {
+      // 画路径
+      if (v.path && v.path.length > 1) {
+        const latlngs = v.path.map(p => [p.latitude, p.longitude]);
+        routesLayer.addLayer(L.polyline(latlngs, {
+          color: v.n_targets > 0 ? "#ffc107" : "#888",
+          weight: 2,
+          opacity: v.n_targets > 0 ? 0.8 : 0.3,
+          dashArray: "6,4",
+        }));
+      }
+
+      // 车辆图标
+      const loadPct = Math.round(v.load / v.capacity * 100);
+      const icon = L.divIcon({
+        className: "",
+        html: `<div class="vehicle-icon ${v.n_targets > 0 ? 'busy' : ''}" title="VID ${v.vid}">🚚</div>`,
+        iconSize: [22, 22],
+        iconAnchor: [11, 11],
+      });
+      const m = L.marker([v.latitude, v.longitude], { icon });
+      m.bindPopup(`
+        <div class="popup-title">调度车 #${v.vid}</div>
+        <div class="popup-row"><span>载重</span><span>${v.load}/${v.capacity} (${loadPct}%)</span></div>
+        <div class="popup-row"><span>状态</span><span>${v.n_targets > 0 ? `🚛 配送中 · ${v.n_targets}站` : '😴 空闲'}</span></div>
+        <div class="popup-row"><span>剩余忙碌</span><span>${v.busy_until_min} min</span></div>
+      `);
+      vehiclesLayer.addLayer(m);
+    });
+  }
+
+  function renderStats() {
+    if (!lastData) return;
+    const st = lastData.stats;
+    const field = planField(currentPlan);
+
+    document.getElementById("sTotal").textContent = st.total;
+
+    let empty, has, labelE, labelH;
+    if (currentPlan === "base") {
+      empty = st.base_empty; has = st.base_has;
+      labelE = "基线·空站"; labelH = "基线·有车";
+    } else if (currentPlan === "plan_a") {
+      empty = st.plan_a_empty; has = st.plan_a_has;
+      labelE = "方案A·空站"; labelH = "方案A·有车";
+    } else {
+      empty = st.plan_b_empty_after; has = st.plan_b_has_after;
+      labelE = "方案B·空站"; labelH = "方案B·有车";
+    }
+
+    document.getElementById("sEmpty").textContent = empty;
+    document.getElementById("sHas").textContent = has;
+    document.getElementById("sLabelEmpty").textContent = labelE;
+    document.getElementById("sLabelHas").textContent = labelH;
+
+    const dispatchBox = document.getElementById("dispatchBox");
+    if (currentPlan === "plan_b") {
+      dispatchBox.style.display = "block";
+      document.getElementById("sDispatch").textContent = st.plan_b_dispatch_targets;
+      document.getElementById("sVehicle").textContent = st.plan_b_vehicles_active;
+      document.getElementById("sFleet").textContent = lastData.vehicles ? lastData.vehicles.length : 0;
+    } else {
+      dispatchBox.style.display = "none";
+    }
+  }
+
+  function _rateClass(val) {
+    if (val == null) return "";
+    if (val <= 0.02) return "good";
+    if (val <= 0.05) return "warn";
+    return "bad";
+  }
+
+  function _rateClassRecall(val) {
+    if (val == null) return "";
+    if (val >= 0.90) return "good";
+    if (val >= 0.70) return "warn";
+    return "bad";
+  }
+
+  function _fmtRate(val) {
+    if (val == null) return "—";
+    return (val * 100).toFixed(2) + "%";
+  }
+
+  function renderComparison() {
+    const section = document.getElementById("cmpSection");
+    const cmp = lastData && lastData.comparison_vs_10min_ago;
+    if (!cmp) {
+      section.innerHTML = `<div class="cmp-note">等待历史数据...</div>`;
+      return;
+    }
+
+    if (!cmp.ready) {
+      let msg;
+      if (cmp.reason === "no_history") {
+        msg = `等待历史数据... (首次访问后约 ${cmp.need_min} 分钟产出)`;
+      } else if (cmp.reason === "not_yet") {
+        const m = Math.ceil(cmp.need_sec / 60);
+        msg = `等待精确 10 分钟窗口... (最老记录仅 ${cmp.oldest_ts_ago_min} 分钟前，约再等 ${m} 分钟)`;
+      } else if (cmp.reason === "low_overlap") {
+        msg = `等待足够重叠站点...`;
+      } else {
+        msg = `等待中...`;
+      }
+      section.innerHTML = `<div class="cmp-note">${msg}</div>`;
+      return;
+    }
+
+    const plans = [
+      { key: "base",  label: "基线" },
+      { key: "plan_a", label: "方案A" },
+      { key: "plan_b", label: "方案B" },
+    ];
+
+    let html = `<div class="cmp-sub">对比 ${cmp.predict_ts_ago_min} 分钟前预测 · ${cmp.n_compared_stations} 站</div>`;
+    html += `<table class="cmp-table">
+      <thead><tr>
+        <th></th><th>基线</th><th>方案A</th><th>方案B</th>
+      </tr></thead><tbody>`;
+
+    // 到站扑空率（越低越好）
+    html += `<tr><td>到站扑空率</td>`;
+    for (const p of plans) {
+      const v = cmp[p.key]["到站扑空率"];
+      html += `<td class="${_rateClass(v)}">${_fmtRate(v)}</td>`;
+    }
+    html += `</tr>`;
+
+    // 空站检出率（越高越好）
+    html += `<tr><td>空站检出率</td>`;
+    for (const p of plans) {
+      const v = cmp[p.key]["空站检出率"];
+      html += `<td class="${_rateClassRecall(v)}">${_fmtRate(v)}</td>`;
+    }
+    html += `</tr>`;
+
+    // 有车建议覆盖率
+    html += `<tr><td>覆盖率</td>`;
+    for (const p of plans) {
+      const v = cmp[p.key]["有车建议覆盖率"];
+      html += `<td>${_fmtRate(v)}</td>`;
+    }
+    html += `</tr>`;
+
+    // 漏报/误报 计数
+    html += `<tr><td>漏报空站</td>`;
+    for (const p of plans) {
+      html += `<td>${cmp[p.key]["漏报空站数"]}</td>`;
+    }
+    html += `</tr>`;
+
+    html += `</tbody></table>`;
+    section.innerHTML = html;
+  }
+
+  function renderAll() {
+    renderStations();
+    renderVehicles();
+    renderStats();
+    renderComparison();
+  }
+
+  // ── 倒计时 + 自动刷新 ──
+  let _firstReqDone = false;
+  setInterval(() => {
+    countdown--;
+    document.getElementById("countdown").textContent = countdown + "s";
+    if (countdown <= 0) fetchData();
+  }, 1000);
+
+  // ── 启动 ──
+  window._firstFetchTs = Date.now() / 1000;
+  fetchData();
+</script>
+</body>
+</html>
